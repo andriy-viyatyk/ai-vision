@@ -121,6 +121,17 @@ function collectKindHits(
             matchedLine: line,
             origin: "member",
         }, candidates, nextOrder);
+        // A member's own help is indexed like a node's help: per line, in the lowest origin tier,
+        // pointing at the `$help` path that shows it.
+        for (const helpLine of member.help?.split("\n") ?? []) {
+            if (!helpLine.trim()) continue;
+            addCandidate(`${member.name} ${helpLine}`, queryTokens, {
+                path: `${joinChildPath(path, member.name)}.$help`,
+                kind: descriptor.kind,
+                matchedLine: helpLine.trim(),
+                origin: "help-text",
+            }, candidates, nextOrder);
+        }
     }
 
     // A request like "where do I change the language" is about a control on screen, not about the

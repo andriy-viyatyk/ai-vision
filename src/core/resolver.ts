@@ -1,8 +1,8 @@
-import { buildDescription, buildErrorHint, buildHelp, buildHint, IHint } from "./hint.js";
+import { buildDescription, buildErrorHint, buildHelp, buildHint, buildMemberHelp, IHint } from "./hint.js";
 import { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
 import { formatPath, parsePath, PathSegment, PathSyntaxError } from "./path-parser.js";
 import { DEFAULT_MAX_LENGTH, shapeResult } from "./result-shaper.js";
-import { getAiVision, IAiVisionDescriptor } from "./types.js";
+import { getAiVision, IAiMember, IAiVisionDescriptor } from "./types.js";
 import { noArgumentsWarning } from "./argument-validation.js";
 import { errCode, errMessage } from "./errors.js";
 import type { IAiEventsBlock } from "./events.js";
@@ -59,7 +59,11 @@ export interface ICallResult {
     resolvedUpTo?: string;
 }
 
-/** Per-session memory of which kinds' member lists the agent has already received. */
+/**
+ * Per-session memory of which kinds' member lists the agent has already received. It also holds
+ * one `$group:<key>` entry (`memberGroupSeenKey`) per shared member group printed in full; a host
+ * that rebuilds the set across processes records `hint.kind` and every `hint.groups` entry.
+ */
 export type SeenKinds = Set<string>;
 
 interface ErrorAtOptions {
@@ -91,6 +95,8 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
     const walked: PathSegment[] = [];
     let argumentWarning: string | undefined;
     let walkedContainsCall = false;
+    /** The declared member the last walked segment named (not called), for `<member>.$help`. */
+    let lastMember: IAiMember | undefined;
 
     for (let i = 0; i < segments.length; i++) {
         const segment = segments[i];
@@ -98,10 +104,17 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
         const descriptor = getAiVision(current);
 
         if (segment.type === "help") {
+            // `<path>.<member>.$help`: the member's own `help` comes first, ahead of the value's
+            // node help; for a plain value it replaces the "no descriptor" error.
+            const memberHelp = lastMember?.help?.trim()
+                ? buildMemberHelp(formatPath(walked), lastMember)
+                : undefined;
             if (!descriptor) {
+                if (memberHelp) return { path, result: memberHelp };
                 return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to explain. Its value is shown instead.`, ...shapeResult(current, maxLength) };
             }
-            return { path, result: await buildHelp(formatPath(walked), descriptor) };
+            const nodeHelp = await buildHelp(formatPath(walked), descriptor);
+            return { path, result: memberHelp ? `${memberHelp}\n\n${nodeHelp}` : nodeHelp };
         }
 
         // Answered here, ahead of the restricted gate below, for the same reason `$help` is: a
@@ -120,6 +133,7 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
         }
 
         let invokedCall = false;
+        let nextMember: IAiMember | undefined;
         try {
             if (segment.type === "index") {
                 const next = indexInto(current, descriptor, segment.key);
@@ -184,21 +198,34 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
                     } else if (!isLast && segments[i + 1].type === "help" && getAiVision(value)) {
                         // A method may expose its own descriptor for a traversable `$help` path;
                         // ordinary methods retain the existing uncalled-method description.
+                    } else if (!isLast && segments[i + 1].type === "help") {
+                        // `<method>.$help`: prose, like every other `$help`.
+                        walked.push(segment);
+                        return { path, result: buildMemberHelp(formatPath(walked), member) };
                     } else {
                         // Naming a method without calling it: describe it rather than invoking it.
                         walked.push(segment);
+                        const help = member.help?.trim();
                         return {
                             path,
-                            result: { kind: "method", signature: member.signature ?? `${name}()`, summary: member.summary, note: `Call it as "${formatPath(walked)}()" (or pass "args").` },
+                            result: {
+                                kind: "method",
+                                signature: member.signature ?? `${name}()`,
+                                summary: member.summary,
+                                ...(help ? { help } : {}),
+                                note: `Call it as "${formatPath(walked)}()" (or pass "args").`,
+                            },
                         };
                     }
                 }
                 current = await value;
+                nextMember = segment.type === "member" && !invokedCall ? member : undefined;
             }
         } catch (error) {
             return await errorAt(path, walked, current, seenKinds, hintMode, errMessage(error), { code: errCode(error) }, walkedContainsCall);
         }
         walkedContainsCall ||= invokedCall;
+        lastMember = nextMember;
         walked.push(segment);
     }
 
@@ -245,10 +272,18 @@ async function nodeHint(
     const descriptor = getAiVision(node);
     if (!descriptor) return undefined;
     const includeMembers = mode === "always" || !seenKinds.has(descriptor.kind);
+    // "always" prints every shared member group in full.
+    const seen = mode === "always" ? undefined : seenKinds;
     seenKinds.add(descriptor.kind);
     const identity = descriptor.identity?.();
     const hintPath = identity ?? (walkedContainsCall ? "" : path);
-    return buildHint(hintPath, descriptor, includeMembers, walkedContainsCall && !identity);
+    return recordGroups(await buildHint(hintPath, descriptor, includeMembers, walkedContainsCall && !identity, seen), seenKinds);
+}
+
+/** Record the member groups a hint printed in full, as hosts do with `IHint.groups`. */
+function recordGroups(hint: IHint, seenKinds: SeenKinds): IHint {
+    for (const key of hint.groups ?? []) seenKinds.add(key);
+    return hint;
 }
 
 async function errorAt(
@@ -296,10 +331,11 @@ async function errorNodeHint(
     const descriptor = getAiVision(node);
     if (!descriptor) return undefined;
     const includeMembers = mode === "always" || !seenKinds.has(descriptor.kind);
+    const seen = mode === "always" ? undefined : seenKinds;
     seenKinds.add(descriptor.kind);
     const identity = descriptor.identity?.();
     const hintPath = identity ?? (walkedContainsCall ? "" : path);
-    return buildErrorHint(hintPath, descriptor, includeMembers, walkedContainsCall && !identity);
+    return recordGroups(await buildErrorHint(hintPath, descriptor, includeMembers, walkedContainsCall && !identity, seen), seenKinds);
 }
 
 async function shapeResolvedResult(value: unknown, maxLength: number): Promise<ReturnType<typeof shapeResult>> {

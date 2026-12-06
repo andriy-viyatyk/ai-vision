@@ -223,6 +223,8 @@ function describeNode(
                 ...(member.caution !== undefined ? { caution: member.caution } : {}),
                 ...(member.writable !== undefined ? { writable: member.writable } : {}),
                 ...(member.hidden === true ? { hidden: true } : {}),
+                ...(typeof member.help === "string" && member.help ? { help: member.help } : {}),
+                ...(typeof member.group === "string" && member.group ? { group: member.group } : {}),
                 ...remoteFields,
                 ...(nestedShape ? { node: nestedShape } : {}),
                 ...(itemShape ? { item: itemShape } : {}),
@@ -238,12 +240,19 @@ function describeNode(
     const item = descriptor.index
         ? describeIndexedItem(descriptor, onWarning, visiting)
         : undefined;
+    const groups = descriptor.groups?.map(group => ({ key: group.key, title: group.title }));
+    const childrenLimit = descriptor.childrenLimit === Infinity
+        ? null // JSON has no Infinity; null means "list all"
+        : typeof descriptor.childrenLimit === "number" && Number.isFinite(descriptor.childrenLimit) ? descriptor.childrenLimit : undefined;
     const result: IAiNodeShape = {
         kind: descriptor.kind,
         summary: descriptor.summary,
         ...(descriptor.overview !== undefined ? { overview: descriptor.overview } : {}),
         ...(help !== undefined ? { help } : {}),
         members,
+        ...(groups?.length ? { groups } : {}),
+        ...(childrenLimit !== undefined ? { childrenLimit } : {}),
+        ...(descriptor.childrenMore !== undefined ? { childrenMore: descriptor.childrenMore } : {}),
         ...(elements ? { elements } : {}),
         ...(descriptor.index ? { indexable: true } : {}),
         ...(descriptor.children ? { hasChildren: true } : {}),

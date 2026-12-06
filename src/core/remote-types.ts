@@ -1,4 +1,4 @@
-import type { IAiElementDeclaration, IAiMember } from "./types.js";
+import type { IAiElementDeclaration, IAiMember, IAiMemberGroup } from "./types.js";
 
 export interface IAiVisionShape {
     readonly schemaVersion: number;
@@ -11,6 +11,12 @@ export interface IAiNodeShape {
     readonly overview?: string;
     readonly help?: string;
     readonly members: readonly IAiMemberShape[];
+    /** Titles of shared member groups (`IAiVisionDescriptor.groups`). Optional; added in 1.6. */
+    readonly groups?: readonly IAiMemberGroup[];
+    /** `IAiVisionDescriptor.childrenLimit`; `Infinity` does not survive JSON, so send `null` for "list all". Added in 1.6. */
+    readonly childrenLimit?: number | null;
+    /** `IAiVisionDescriptor.childrenMore`. Added in 1.6. */
+    readonly childrenMore?: string;
     readonly elements?: readonly IAiElementDeclaration[];
     readonly indexable?: boolean;
     readonly hasChildren?: boolean;
@@ -18,7 +24,7 @@ export interface IAiNodeShape {
     readonly item?: IAiNodeShape;
 }
 
-export interface IAiMemberShape extends Pick<IAiMember, "name" | "kind" | "summary" | "signature" | "caution" | "writable" | "hidden"> {
+export interface IAiMemberShape extends Pick<IAiMember, "name" | "kind" | "summary" | "signature" | "caution" | "writable" | "hidden" | "help" | "group"> {
     readonly indexable?: boolean;
     readonly timeoutMs?: number;
     readonly node?: IAiNodeShape;

@@ -35,6 +35,41 @@ export interface IAiMember {
      * for host-internal members an agent should not be steered to.
      */
     readonly hidden?: boolean;
+    /**
+     * Long-form text for this one member. Never printed in member lists (hints, `$help` member
+     * lines); returned by `<path>.<member>.$help` and carried in `$describe` members. Keep the
+     * `summary` to one short sentence and move the detail here.
+     */
+    readonly help?: string;
+    /**
+     * Key of a shared member group (see `IAiVisionDescriptor.groups`). Members of one group are
+     * printed together under the group's title, and in full only once per session: a later kind
+     * carrying the same group prints one line with the member names. The member still belongs
+     * to this descriptor's `members` and resolves like any other.
+     */
+    readonly group?: string;
+}
+
+/** A shared member group: the header printed above the group's member lines. */
+export interface IAiMemberGroup {
+    /** The key members name in `IAiMember.group`. */
+    readonly key: string;
+    /** Short header text, e.g. `automation (shared by browser pages and boards)`. */
+    readonly title: string;
+}
+
+/** Children listed in hints and `$help` when a descriptor sets no `childrenLimit`. */
+export const DEFAULT_CHILDREN_LIMIT = 20;
+
+/**
+ * Prefix of the per-session seen-set entries that record a member group printed in full. The `$`
+ * keeps the entries apart from kind names, which are type names.
+ */
+export const MEMBER_GROUP_SEEN_PREFIX = "$group:";
+
+/** The seen-set entry for a member group key: `$group:<key>`. */
+export function memberGroupSeenKey(key: string): string {
+    return MEMBER_GROUP_SEEN_PREFIX + key;
 }
 
 /** The members discovery shows: every member except `hidden` ones. */
@@ -80,6 +115,17 @@ export interface IAiVisionDescriptor {
     readonly summary: string;
     /** Static members the agent may name in a path. Never produced by reflection. */
     readonly members: readonly IAiMember[];
+    /** Titles of the shared member groups named by `IAiMember.group`. A group key without an
+     *  entry here is printed with the key as its title. */
+    readonly groups?: readonly IAiMemberGroup[];
+    /**
+     * At most this many live children are listed in hints and `$help` (default
+     * `DEFAULT_CHILDREN_LIMIT`); the rest are counted in a final `… +N more` line. `Infinity`
+     * lists all. `$describe` is never capped.
+     */
+    readonly childrenLimit?: number;
+    /** Replaces the default advice on the `… +N more` line, e.g. naming a list or search method. */
+    readonly childrenMore?: string;
     /** Compact first-step map emitted by the empty-path hint and root `$help`, when present. */
     readonly overview?: string;
     /** Long-form guidance returned for `<path>.$help`. */

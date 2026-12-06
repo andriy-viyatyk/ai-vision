@@ -77,7 +77,7 @@ Details: call with path "$help".
 
 ### 3. Put it behind one `call` tool
 
-The host keeps one `seenKinds` set per agent session. This small adapter accepts already-decoded tool input; an MCP schema can describe `path` as a string, `args` as a JSON array, and `value` as any JSON value.
+The host keeps one `seenKinds` set per agent session (see [Hints and the session set](#hints-and-the-session-set)). This small adapter accepts already-decoded tool input; an MCP schema can describe `path` as a string, `args` as a JSON array, and `value` as any JSON value.
 
 ```js
 import { resolveCall } from "ai-vision";
@@ -179,6 +179,9 @@ Every exposed node carries `aiVision: IAiVisionDescriptor`:
 | `kind` | Stable type name used to deduplicate member hints. |
 | `summary` | One sentence shown wherever the node is listed. |
 | `members` | Static allow-list of properties and methods; reflection is not used. |
+| `groups` | Optional titles `{ key, title }` for the shared member groups named by `IAiMember.group`. |
+| `childrenLimit` | Optional cap on live children listed in hints and `$help` (default `20`, `DEFAULT_CHILDREN_LIMIT`; `Infinity` lists all). `$describe` is never capped. |
+| `childrenMore` | Optional text for the `… +N more` line, replacing the default advice, e.g. naming a list or search method. |
 | `overview` | Compact first-step map shown on the root hint and `$help`. |
 | `help` | Long-form text, or a synchronous function returning it, for `<path>.$help`. |
 | `identity` | Optional synchronous function returning the node's canonical root-relative path. |
@@ -202,13 +205,76 @@ Each `IAiMember` has:
 | `writable` | For properties, allows assignment through `value`. |
 | `node` | Says the property value is another safe AiVision node that search may follow. |
 | `hidden` | The member resolves normally but is left out of discovery: hints, `$help`, `$describe`, `helpSearch` and "Did you mean" suggestions. Use it for aliases of listed members and host-internal members. It crosses `remote`. |
+| `help` | Optional long-form text for this member. Never printed in member lists; returned by `<path>.<member>.$help`, carried in `$describe` members, and indexed by `helpSearch`. It crosses `remote`. |
+| `group` | Optional key of a shared member group (see [Hints and the session set](#hints-and-the-session-set)). It crosses `remote`. |
 
 The resolver awaits every hop, including async properties and calls. Discovery metadata is synchronous: `members`, `index`, `provide`, and `restricted` are called synchronously (while `children` and `summarize` may be async). A descriptor member must be declared, unless a live `children()` segment authorizes that child; plain values without descriptors allow ordinary property access.
+
+### Member help
+
+Keep a member's `summary` to one short sentence and put the detail in its `help`. `<path>.<member>.$help`
+returns prose:
+
+```text
+snapshot() — Accessibility snapshot.
+
+Returns a tree of roles and names.
+
+Call it as "board.snapshot()" (or pass "args").
+```
+
+For a method that is the member line, its `help`, and how to call it (a method without `help` gets the
+same text without the middle paragraph). For a property with `help` whose value is a described node,
+the member's text comes first, then the node's own `$help`; for a plain value it replaces the "no
+AiVision descriptor" error. Naming a method without `$help` and without `args` still returns the
+`{ kind: "method", signature, summary, note }` object, now with `help` when the member has it.
+
+### Hints and the session set
+
+A hint prints a kind's member list the first time the session sees that kind; afterwards only the kind
+line. The host keeps the `SeenKinds` set per agent session and passes it to every `resolveCall`;
+`hints: "always"` resends everything, and clearing the set (for example on a no-path call) starts over.
+
+**Shared member groups.** When several kinds carry the same members (one automation API on several
+host objects, say), give those members a `group` key and declare a title in `groups`. The members stay
+in each descriptor's `members`, so resolution, validation, suggestions, `$describe` and `helpSearch`
+are unchanged. A member list prints them together, at the first member's position, under the title:
+
+```text
+members:
+  url — Current URL.
+  automation (shared by browser pages and boards):
+    click(locator) — Click an element.
+    fill(locator, text) — Type into a field.
+```
+
+The first full print records `$group:<key>` (`memberGroupSeenKey(key)`) in the session set. A later
+kind carrying the same group prints one line instead:
+
+```text
+  automation (shared by browser pages and boards): click, fill — full lines were listed earlier in this session; details: "board.$help" or "board.<member>.$help".
+```
+
+`hints: "always"` and `$help` always print groups in full. `resolveCall` records group keys in the set
+it is given. A host that rebuilds the set across a process boundary records `hint.kind` **and every
+entry of `hint.groups`** (the seen-set keys of the groups that hint printed in full).
+
+**Children cap.** Hints and `$help` list at most `childrenLimit` live children (default 20) and end
+with a count line; `$describe` always lists every child:
+
+```text
+  … +56 more — full list: call "boards.$describe" (its "children" field).
+```
+
+With `childrenMore: "find one with boards.search(text)."` the line reads `  … +56 more — find one with
+boards.search(text).` `formatChildren(path, children, cap?)` applies a cap only when one is passed
+(`childrenCapOf(descriptor)` builds it).
 
 ### Searching the tree
 
 `helpSearch(root, query, limit?)` walks the tree from a root and returns matching members, `$help`
-paragraphs, element purposes, and live child entries, each with its path and origin. Queries and
+paragraphs, member `help` lines (as `help-text`, at the member's `$help` path), element purposes,
+and live child entries, each with its path and origin. Queries and
 indexed text are tokenized across punctuation and camelCase; complete identifiers are retained as
 tokens as well. A query word matches an indexed word exactly or as a prefix, so `row` matches
 `rows` and `addRows`, while `table` does not match `writable`. Common English stop words are
@@ -234,11 +300,12 @@ the same walk, returned as data for a program — a tree view, a generated clien
 
 ```js
 await resolveCall(root, { path: "pages[0].editor.$describe" });
-// → { path, kind, summary, members[], children[], overview?, help?, identity?, restricted? }
+// → { path, kind, summary, members[], children[], groups?, overview?, help?, identity?, restricted? }
 ```
 
 Each child carries the absolute `path` it resolves at alongside its raw `segment`, so a consumer
-building a tree does not re-implement `joinChildPath`. Like `$help`, `$describe` must be the last
+building a tree does not re-implement `joinChildPath`. Members carry their `help` and `group`, and
+`children` is never capped by `childrenLimit`. Like `$help`, `$describe` must be the last
 segment, is answered by remote hosts as well as local roots, and answers *ahead* of the
 `restricted()` gate — a restricted node describes itself, carries its `restricted` text, and
 still resolves nothing beneath it.
@@ -249,7 +316,7 @@ to change, whereas the `$describe` shape is a contract. Hosts are advised not to
 
 ### Remote contract
 
-`IAiVisionShape` is `{ schemaVersion, root }`. An `IAiNodeShape` contains `kind`, `summary`, optional `overview` and resolved `help`, `members`, optional element declarations, `indexable`, `hasChildren`, and an optional `item` shape. An `IAiMemberShape` contains the `IAiMember` fields plus optional `indexable`, `timeoutMs`, nested `node`, and indexed `item`. Values, functions, and live children are fetched per request; the shape contains structure only.
+`IAiVisionShape` is `{ schemaVersion, root }`. An `IAiNodeShape` contains `kind`, `summary`, optional `overview` and resolved `help`, `members`, optional `groups`, `childrenLimit` (`null` for "list all", since JSON has no `Infinity`) and `childrenMore`, optional element declarations, `indexable`, `hasChildren`, and an optional `item` shape. An `IAiMemberShape` contains the `IAiMember` fields (including the optional `help` and `group`) plus optional `indexable`, `timeoutMs`, nested `node`, and indexed `item`. Values, functions, and live children are fetched per request; the shape contains structure only.
 
 The wire request is `IAiRemoteRequest`: `{ action, path, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
 

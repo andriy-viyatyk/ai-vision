@@ -1,5 +1,6 @@
 import type {
     IAiMember,
+    IAiMemberGroup,
     IAiElementDeclaration,
     IAiVisible,
     IAiVisionDescriptor,
@@ -59,12 +60,21 @@ export function createRemoteProxy(
             ...(member.writable !== undefined ? { writable: member.writable } : {}),
             ...(member.hidden === true ? { hidden: true } : {}),
             ...(member.node !== undefined ? { node: true } : {}),
+            ...(typeof member.help === "string" && member.help ? { help: member.help } : {}),
+            ...(typeof member.group === "string" && member.group ? { group: member.group } : {}),
         }));
+        const groups = sanitizeGroups(nodeShape.groups);
+        const childrenLimit = nodeShape.childrenLimit === null
+            ? Infinity
+            : typeof nodeShape.childrenLimit === "number" && nodeShape.childrenLimit >= 0 ? nodeShape.childrenLimit : undefined;
 
         const descriptor: IAiVisionDescriptor = {
             kind: nodeShape.kind,
             summary: nodeShape.summary,
             members: descriptorMembers,
+            ...(groups.length ? { groups } : {}),
+            ...(childrenLimit !== undefined ? { childrenLimit } : {}),
+            ...(typeof nodeShape.childrenMore === "string" && nodeShape.childrenMore ? { childrenMore: nodeShape.childrenMore } : {}),
             ...(nodeShape.overview !== undefined ? { overview: nodeShape.overview } : {}),
             ...(nodeShape.elements !== undefined ? { elements } : {}),
             ...(nodeShape.help !== undefined ? {
@@ -261,6 +271,14 @@ function sanitizeMembers(
         valid.push(member);
     }
     return valid;
+}
+
+/** Group titles from a remote shape: well-formed `{ key, title }` entries only (older remotes send none). */
+function sanitizeGroups(groups: readonly IAiMemberGroup[] | undefined): IAiMemberGroup[] {
+    if (!Array.isArray(groups)) return [];
+    return groups
+        .filter(group => group && typeof group.key === "string" && group.key && typeof group.title === "string")
+        .map(group => ({ key: group.key, title: group.title }));
 }
 
 function sanitizeElements(

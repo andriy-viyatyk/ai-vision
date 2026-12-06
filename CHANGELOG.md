@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.6.0
+
+- `IAiMember.help`: long-form text for one member, never printed in member lists. It is returned by
+  `<path>.<member>.$help`, carried in `$describe` members, and indexed by `helpSearch` as help text
+  at the member's `$help` path. `<method>.$help` now returns prose (member line, help, how to call
+  it) instead of the method object; naming a method alone still returns the object, with `help`
+  added. `<property>.$help` puts the member's help ahead of the value's node help, and for a plain
+  value returns it instead of the "no AiVision descriptor" error.
+- Shared member groups: `IAiMember.group` and `IAiVisionDescriptor.groups` (`{ key, title }`).
+  Member lists print a group's members together under its title. A hint prints a group in full once
+  per session and records `$group:<key>` (`memberGroupSeenKey`) in the session set; later kinds with
+  the same group print one line with the member names. `hints: "always"` and `$help` print groups in
+  full. `IHint.groups` lists the seen-set keys a hint printed in full: hosts that rebuild the set
+  across processes must record them next to `hint.kind`.
+- Live children cap: hints and `$help` list at most `childrenLimit` children (default 20,
+  `DEFAULT_CHILDREN_LIMIT`; `Infinity` lists all) followed by `… +N more — <advice>`; the advice
+  defaults to the node's `$describe` path and can be replaced with `childrenMore`. `$describe` is
+  never capped.
+- Remote: `IAiMemberShape` carries `help` and `group`; `IAiNodeShape` carries `groups`,
+  `childrenLimit` (`null` = list all) and `childrenMore`. All optional: older remotes and hosts
+  keep working.
+- Added exports `IAiMemberGroup`, `DEFAULT_CHILDREN_LIMIT`, `MEMBER_GROUP_SEEN_PREFIX`,
+  `memberGroupSeenKey`, `IChildrenCap`, `childrenCapOf`, `buildMemberHelp`; optional parameters on
+  `formatMembers` (groups), `formatChildren` (cap), `buildHint` and `buildErrorHint` (seen set).
+- `AI_VISION_VERSION` reports `1.6.0` (it had stayed at `1.5.0` in 1.5.1).
+
 ## 1.5.1
 
 - Result shaping marks an object `{ kind: "circular" }` only when it contains itself (it is one of

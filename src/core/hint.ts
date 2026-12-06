@@ -1,4 +1,12 @@
-import { IAiChild, IAiMember, IAiVisionDescriptor, visibleMembers } from "./types.js";
+import {
+    DEFAULT_CHILDREN_LIMIT,
+    IAiChild,
+    IAiMember,
+    IAiMemberGroup,
+    IAiVisionDescriptor,
+    memberGroupSeenKey,
+    visibleMembers,
+} from "./types.js";
 import { joinChildPath } from "./path-parser.js";
 
 /**
@@ -10,23 +18,74 @@ import { joinChildPath } from "./path-parser.js";
 export interface IHint {
     kind: string;
     text: string;
+    /**
+     * Seen-set entries (`memberGroupSeenKey(key)`, i.e. `$group:<key>`) for the shared member
+     * groups this hint printed in full. A host that keeps its own per-session seen set adds these
+     * next to `kind`, so a later kind with the same group prints it as one compact line.
+     * `resolveCall` adds them to the set it was given by itself. Absent when no group was printed
+     * in full.
+     */
+    groups?: readonly string[];
 }
 
-export function formatChildren(path: string, children: readonly IAiChild[]): string {
+/** How many live children a list shows, and the advice on its `… +N more` line. */
+export interface IChildrenCap {
+    /** At most this many children are listed; `Infinity` lists all. */
+    readonly limit: number;
+    /** Replaces the default advice after `… +N more — `. */
+    readonly more?: string;
+}
+
+/** The children cap a descriptor asks for: `childrenLimit` (default 20) and `childrenMore`. */
+export function childrenCapOf(descriptor: IAiVisionDescriptor): IChildrenCap {
+    const declared = descriptor.childrenLimit;
+    const limit = declared === Infinity
+        ? Infinity
+        : typeof declared === "number" && Number.isFinite(declared) && declared >= 0
+            ? Math.floor(declared)
+            : DEFAULT_CHILDREN_LIMIT;
+    const more = typeof descriptor.childrenMore === "string" && descriptor.childrenMore.trim()
+        ? descriptor.childrenMore.trim()
+        : undefined;
+    return { limit, ...(more ? { more } : {}) };
+}
+
+function capChildren(children: readonly IAiChild[], cap: IChildrenCap | undefined): { shown: readonly IAiChild[]; rest: number } {
+    if (!cap || children.length <= cap.limit) return { shown: children, rest: 0 };
+    return { shown: children.slice(0, cap.limit), rest: children.length - cap.limit };
+}
+
+/** `  … +N more — <advice>`; `describePath` undefined means the list is relative to an unnamed object. */
+function moreLine(rest: number, cap: IChildrenCap, describePath: string | undefined): string {
+    const advice = cap.more
+        ?? (describePath === undefined
+            ? `full list: "$describe" on this object (its "children" field).`
+            : `full list: call "${describePath ? `${describePath}.$describe` : "$describe"}" (its "children" field).`);
+    return `  … +${rest} more — ${advice}`;
+}
+
+function childLine(prefix: string, child: IAiChild): string {
+    const line = `  ${prefix} — ${child.kind}: ${child.summary}`;
+    return child.restricted ? `${line} [restricted: ${child.restricted}]` : line;
+}
+
+/**
+ * The `children (live):` block. With a `cap`, at most `cap.limit` children are listed and the
+ * rest are counted in a final `… +N more` line; without one, every child is listed.
+ */
+export function formatChildren(path: string, children: readonly IAiChild[], cap?: IChildrenCap): string {
     if (children.length === 0) return "";
-    const lines = children.map(child => {
-        const line = `  ${joinChildPath(path, child.segment)} — ${child.kind}: ${child.summary}`;
-        return child.restricted ? `${line} [restricted: ${child.restricted}]` : line;
-    });
+    const { shown, rest } = capChildren(children, cap);
+    const lines = shown.map(child => childLine(joinChildPath(path, child.segment), child));
+    if (rest > 0 && cap) lines.push(moreLine(rest, cap, path));
     return `children (live):\n${lines.join("\n")}`;
 }
 
-function formatRelativeChildren(children: readonly IAiChild[]): string {
+function formatRelativeChildren(children: readonly IAiChild[], cap?: IChildrenCap): string {
     if (children.length === 0) return "";
-    const lines = children.map(child => {
-        const line = `  ${child.segment} — ${child.kind}: ${child.summary}`;
-        return child.restricted ? `${line} [restricted: ${child.restricted}]` : line;
-    });
+    const { shown, rest } = capChildren(children, cap);
+    const lines = shown.map(child => childLine(child.segment, child));
+    if (rest > 0 && cap) lines.push(moreLine(rest, cap, undefined));
     return `children (relative to this object):\n${lines.join("\n")}`;
 }
 
@@ -39,39 +98,123 @@ export function formatMember(member: IAiMember): string {
     return `  ${name} — ${member.summary}${suffix}`;
 }
 
-export function formatMembers(allMembers: readonly IAiMember[]): string {
+interface MemberListOptions {
+    readonly groups?: readonly IAiMemberGroup[];
+    /** The session's seen set: a group already in it prints as one compact line. Omit to print
+     *  every group in full. */
+    readonly seen?: ReadonlySet<string>;
+    /** Path the compact line points at for the full lines; `undefined` = an unnamed object. */
+    readonly helpPath?: string;
+}
+
+interface MemberList {
+    readonly text: string;
+    /** Seen-set entries of the groups printed in full. */
+    readonly fullGroups: readonly string[];
+}
+
+function groupTitle(key: string, groups: readonly IAiMemberGroup[] | undefined): string {
+    const title = groups?.find(group => group.key === key)?.title?.trim().replace(/:+$/, "").trim();
+    return title || key;
+}
+
+function compactGroupAdvice(helpPath: string | undefined): string {
+    if (helpPath === undefined) return "full lines were listed earlier in this session; details: \"$help\" on this object.";
+    const base = helpPath ? `${helpPath}.` : "";
+    return `full lines were listed earlier in this session; details: "${base}$help" or "${base}<member>.$help".`;
+}
+
+/**
+ * Members in declared order; the members of a shared group are printed together, at the first
+ * member's position, under the group's title. A group already in `seen` prints one line with the
+ * member names only.
+ */
+function renderMembers(allMembers: readonly IAiMember[], options: MemberListOptions = {}): MemberList {
     const members = visibleMembers(allMembers);
-    if (members.length === 0) return "";
-    return `members:\n${members.map(formatMember).join("\n")}`;
+    if (members.length === 0) return { text: "", fullGroups: [] };
+    const lines: string[] = [];
+    const fullGroups: string[] = [];
+    const printedGroups = new Set<string>();
+    for (const member of members) {
+        if (!member.group) {
+            lines.push(formatMember(member));
+            continue;
+        }
+        if (printedGroups.has(member.group)) continue;
+        printedGroups.add(member.group);
+        const groupMembers = members.filter(item => item.group === member.group);
+        const title = groupTitle(member.group, options.groups);
+        const seenKey = memberGroupSeenKey(member.group);
+        if (options.seen?.has(seenKey)) {
+            lines.push(`  ${title}: ${groupMembers.map(item => item.name).join(", ")} — ${compactGroupAdvice(options.helpPath)}`);
+        } else {
+            lines.push(`  ${title}:`);
+            for (const item of groupMembers) lines.push(`  ${formatMember(item)}`);
+            fullGroups.push(seenKey);
+        }
+    }
+    return { text: `members:\n${lines.join("\n")}`, fullGroups };
+}
+
+/** The `members:` block, every line in full; grouped members under their group's title. */
+export function formatMembers(allMembers: readonly IAiMember[], groups?: readonly IAiMemberGroup[]): string {
+    return renderMembers(allMembers, { groups }).text;
+}
+
+/**
+ * The `<path>.<member>.$help` text for one member: its member line, its own `help`, and for a
+ * method how to call it. `memberPath` is the member's full path.
+ */
+export function buildMemberHelp(memberPath: string, member: IAiMember): string {
+    const parts = [formatMember(member).trim()];
+    const help = member.help?.trim();
+    if (help) parts.push(help);
+    if (member.kind === "method") parts.push(`Call it as "${memberPath}()" (or pass "args").`);
+    return parts.join("\n\n");
+}
+
+function withGroups(hint: IHint, fullGroups: readonly string[]): IHint {
+    return fullGroups.length ? { ...hint, groups: fullGroups } : hint;
 }
 
 /**
  * Build the hint returned alongside a result.
  * @param includeMembers false once the session has already seen this kind's member list.
+ * @param seen the session's seen set, read only: shared member groups already in it print as one
+ *   compact line. Omit it (as for `hints: "always"`) to print every group in full. The groups
+ *   printed in full are reported in `IHint.groups`; the caller records them.
  */
 export async function buildHint(
     path: string,
     descriptor: IAiVisionDescriptor,
     includeMembers: boolean,
     relativeChildren = false,
+    seen?: ReadonlySet<string>,
 ): Promise<IHint> {
     const parts: string[] = [`${descriptor.kind} — ${descriptor.summary}`];
     const restricted = descriptor.restricted?.();
     if (restricted) parts.push(`restricted: ${restricted}`);
     const children = await descriptor.children?.() ?? [];
+    const cap = childrenCapOf(descriptor);
     const childrenText = relativeChildren
-        ? formatRelativeChildren(children)
-        : formatChildren(path, children);
+        ? formatRelativeChildren(children, cap)
+        : formatChildren(path, children, cap);
     if (childrenText) parts.push(childrenText);
     if (path === "" && descriptor.overview) parts.push(descriptor.overview);
+    let fullGroups: readonly string[] = [];
     if (includeMembers) {
-        const membersText = formatMembers(descriptor.members);
-        if (membersText) parts.push(membersText);
+        const list = renderMembers(descriptor.members, {
+            groups: descriptor.groups,
+            seen,
+            helpPath: relativeChildren ? undefined : path,
+        });
+        fullGroups = list.fullGroups;
+        if (list.text) parts.push(list.text);
         if (!relativeChildren) {
             parts.push(`Details: call with path "${path ? `${path}.$help` : "$help"}".`);
         }
     }
-    return { kind: descriptor.kind, text: parts.join("\n") };
+    return withGroups({ kind: descriptor.kind, text: parts.join("\n") }, fullGroups);
 }
 
 /** Build the compact hint used when a forced resolver error has already emitted this kind's members. */
@@ -80,10 +223,11 @@ export async function buildErrorHint(
     descriptor: IAiVisionDescriptor,
     includeMembers: boolean,
     relativeChildren = false,
+    seen?: ReadonlySet<string>,
 ): Promise<IHint> {
-    if (includeMembers) return buildHint(path, descriptor, true, relativeChildren);
+    if (includeMembers) return buildHint(path, descriptor, true, relativeChildren, seen);
     if (relativeChildren) {
-        const childrenText = formatRelativeChildren(await descriptor.children?.() ?? []);
+        const childrenText = formatRelativeChildren(await descriptor.children?.() ?? [], childrenCapOf(descriptor));
         return {
             kind: descriptor.kind,
             text: [
@@ -118,8 +262,12 @@ export interface IAiDescription {
     readonly path: string;
     readonly kind: string;
     readonly summary: string;
+    /** Visible members, including their `help` and `group` fields. */
     readonly members: readonly IAiMember[];
+    /** Every live child: `$describe` is never capped by `childrenLimit`. */
     readonly children: readonly IAiDescriptionChild[];
+    /** Titles of the shared member groups, when the descriptor declares them. */
+    readonly groups?: readonly IAiMemberGroup[];
     /** The descriptor's compact first-step map, when it declares one. */
     readonly overview?: string;
     /** Long-form help, already resolved when the descriptor supplies it as a function. */
@@ -142,6 +290,7 @@ export async function buildDescription(path: string, descriptor: IAiVisionDescri
         summary: descriptor.summary,
         members: visibleMembers(descriptor.members),
         children: children.map(child => ({ ...child, path: joinChildPath(path, child.segment) })),
+        ...(descriptor.groups?.length ? { groups: descriptor.groups } : {}),
         ...(descriptor.overview ? { overview: descriptor.overview } : {}),
         ...(help ? { help: help.trim() } : {}),
         ...(identity ? { identity } : {}),
@@ -149,17 +298,18 @@ export async function buildDescription(path: string, descriptor: IAiVisionDescri
     };
 }
 
-/** The full `$help` rendering: long-form help, then members, then live children. */
+/**
+ * The full `$help` rendering: long-form help, then members, then live children. Every member
+ * group is printed in full (an explicit request); live children follow the descriptor's cap.
+ */
 export async function buildHelp(path: string, descriptor: IAiVisionDescriptor): Promise<string> {
     const parts: string[] = [`${descriptor.kind} — ${descriptor.summary}`];
     if (descriptor.overview) parts.push(descriptor.overview);
     const help = typeof descriptor.help === "function" ? descriptor.help() : descriptor.help;
     if (help) parts.push(help.trim());
-    const membersText = formatMembers(descriptor.members);
+    const membersText = formatMembers(descriptor.members, descriptor.groups);
     if (membersText) parts.push(membersText);
-    const childrenText = formatChildren(path, await descriptor.children?.() ?? []);
+    const childrenText = formatChildren(path, await descriptor.children?.() ?? [], childrenCapOf(descriptor));
     if (childrenText) parts.push(childrenText);
     return parts.join("\n\n");
 }
-
-
