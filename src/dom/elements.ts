@@ -119,8 +119,8 @@ export function createElements(
 
     const declarationsByName = new Map(declarations.map(declaration => [declaration.name, declaration]));
     const members: readonly IAiMember[] = [
-        { name: "elements", kind: "property", summary: "Curated controls owned by this UI surface, with live visibility and resolved selectors." },
-        { name: "highlight", kind: "method", signature: "highlight(name: string, message?: string)", summary: "Highlight one curated UI control by name.", caution: "changes the visible UI; returns as soon as the overlay is drawn — the user dismisses it afterwards" },
+        { name: "elements", kind: "property", summary: "Curated controls of this surface, with live visibility.", help: "Each entry has name, purpose, where, a resolved CSS selector and visible. Use a name with highlight() to point the user at the control." },
+        { name: "highlight", kind: "method", signature: "highlight(name, message?)", summary: "Point the user at one curated control by name.", help: "Draws an overlay with an optional message and returns as soon as it is drawn; the user dismisses it." },
     ];
 
     const provide = (name: string): IProvidedValue | undefined => {

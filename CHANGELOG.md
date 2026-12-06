@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1 — 2026-12-06
+
+- The `elements` and `highlight` members that `createElements()` adds are shorter: one sentence each, with the
+  detail in member `help`. `highlight` no longer carries a caution (it only draws an overlay and returns at once).
+
 ## 1.6.0
 
 - `IAiMember.help`: long-form text for one member, never printed in member lists. It is returned by
