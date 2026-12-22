@@ -41,7 +41,9 @@
       "import": "./dist/dom/ui-highlight.js"
     }
   },
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/dom/ui-highlight.js"
+  ],
   "scripts": {
     "build": "node scripts/generate-highlight-source.mjs && tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "clean": "node scripts/clean.mjs",

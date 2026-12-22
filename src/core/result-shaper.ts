@@ -206,7 +206,7 @@ function shapeContainer(object: object, depth: number, ancestors: WeakSet<object
     }
     // A class instance with no descriptor: do not dump its internals.
     const name = (object as { constructor?: { name?: string } }).constructor?.name || "object";
-    return { kind: name, note: `No AiVision descriptor yet for ${name}; use $help on the parent, or script.execute.` };
+    return { kind: name, note: `No readable description of this ${name}; use $help on the parent to see what is available.` };
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

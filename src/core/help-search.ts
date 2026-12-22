@@ -1,5 +1,6 @@
 ﻿import { joinChildPath, parsePath } from "./path-parser.js";
 import { formatMember } from "./hint.js";
+import { isLiveChildMember, memberInBrackets, readItem, readMember } from "./node-access.js";
 import { getAiVision, visibleMembers } from "./types.js";
 import type { IAiVisionDescriptor } from "./types.js";
 
@@ -227,30 +228,36 @@ function originRank(origin: IHelpSearchOrigin | undefined): number {
     }
 }
 
-/** Follow one child segment from a node - an index or a single member/call. */
+/**
+ * Follow one child segment from a node - an index or a single member/call. The node listed the
+ * first step itself; every further step has to be declared, as it would be for the resolver.
+ */
 async function stepTo(node: unknown, segment: string): Promise<unknown> {
     try {
         const segments = parsePath(segment.startsWith(".") ? segment.slice(1) : `x${segment}`);
+        if (segment.startsWith("[")) segments.shift(); // the synthetic prefix
         let current: unknown = node;
-        for (const step of segments) {
+        for (const [position, step] of segments.entries()) {
+            if (step.type === "help" || step.type === "describe") return undefined;
             const descriptor = getAiVision(current);
-            if (step.type === "index") {
-                current = descriptor?.index ? descriptor.index(step.key) : (current as Record<string, unknown>)?.[String(step.key)];
-            } else if (step.type === "member") {
-                if (step.name === "x" && segment.startsWith("[")) continue; // the synthetic prefix
-                // Match the resolver: descriptor-provided values take precedence over plain properties.
-                const provided = getAiVision(current)?.provide?.(step.name);
-                current = provided ? provided.value : (current as Record<string, unknown>)?.[step.name];
-            } else if (step.type === "call") {
-                // Match the resolver here too, so remote proxy methods are provide-backed.
-                const provided = getAiVision(current)?.provide?.(step.name);
-                const fn = provided ? provided.value : (current as Record<string, unknown>)?.[step.name];
-                if (typeof fn !== "function") return undefined;
-                current = (fn as (...a: unknown[]) => unknown).apply(current, step.args);
-            } else {
-                return undefined;
+            const listed = position === 0;
+            const name = step.type !== "index" ? step.name
+                : listed ? undefined : await memberInBrackets(current, descriptor, step.key);
+            if (step.type === "index" && name === undefined) {
+                current = await readItem(current, descriptor, step.key);
+            } else if (name !== undefined) {
+                const declared = listed || !descriptor
+                    || descriptor.members.some(member => member.name === name)
+                    || await isLiveChildMember(descriptor, name);
+                if (!declared) return undefined;
+                const value = readMember(current, descriptor, name);
+                if (step.type === "call") {
+                    if (typeof value !== "function") return undefined;
+                    current = await (value as (...a: unknown[]) => unknown).apply(current, step.args);
+                } else {
+                    current = await value;
+                }
             }
-            current = await current;
             if (current === undefined || current === null) return undefined;
         }
         return current;

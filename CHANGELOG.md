@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.6.2
+
+Fixes only; every declared member keeps working under the paths that worked before.
+
+- **Only what the app declared.** A name in brackets on a described node without `index()` (`node["title"]`) is held to
+  the member list like `node.title`. A declared name that cannot be written after a dot is read this way. Brackets only
+  read: `args` on a bracketed method answers with the path to call instead.
+- **Names of the JavaScript object system are refused** in every place that reads, writes or calls by a name from a path:
+  the resolver, `expose`, the remote proxy and `helpSearch`. Your own data and members with such a name (a `constructor`
+  field in a record, a `toString` or `apply` method of a class) are not affected. `helpSearch` also follows a child
+  segment sent by a remote only through declared members.
+- **`resolveCall` always answers with an envelope.** A descriptor whose `restricted()`, `children()`, `help()`,
+  `summarize()` or `identity()` throws used to reject the promise, also after the called method had run. Now a
+  value that cannot be read is an `error`, and a failure after a call is a `warning` next to the result.
+- `value` with a path that ends in a call or an index is refused before anything on the path runs.
+- Arguments in the path next to a different `args` (`save(5)` with `args: []`) are an error, and nothing is called. The
+  literals used to be replaced silently.
+- The text for an object without a descriptor no longer names a member that only one application has.
+- `EventLog` option `recentPath`: the call that the formatted text names for reading retained events. Default
+  `events.recent()`, as before.
+- Argument errors and warnings show at most 120 characters of a value, then its length; a long list of valid values is cut
+  with a count.
+- `import "ai-vision/ui-highlight.js"` is no longer removed by bundlers.
+- README: the sample `call` adapter returns the whole envelope, image results as images, and keeps one session set per
+  session.
+
 ## 1.6.1 — 2026-12-06
 
 - The `elements` and `highlight` members that `createElements()` adds are shorter: one sentence each, with the

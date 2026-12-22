@@ -7,6 +7,7 @@ import {
     memberGroupSeenKey,
     visibleMembers,
 } from "./types.js";
+import { callAdvice } from "./node-access.js";
 import { joinChildPath } from "./path-parser.js";
 
 /**
@@ -169,7 +170,7 @@ export function buildMemberHelp(memberPath: string, member: IAiMember): string {
     const parts = [formatMember(member).trim()];
     const help = member.help?.trim();
     if (help) parts.push(help);
-    if (member.kind === "method") parts.push(`Call it as "${memberPath}()" (or pass "args").`);
+    if (member.kind === "method") parts.push(callAdvice(memberPath));
     return parts.join("\n\n");
 }
 

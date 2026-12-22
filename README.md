@@ -77,28 +77,42 @@ Details: call with path "$help".
 
 ### 3. Put it behind one `call` tool
 
-The host keeps one `seenKinds` set per agent session (see [Hints and the session set](#hints-and-the-session-set)). This small adapter accepts already-decoded tool input; an MCP schema can describe `path` as a string, `args` as a JSON array, and `value` as any JSON value.
+The host keeps one `seenKinds` set per agent session (see [Hints and the session set](#hints-and-the-session-set)), so create one tool per session. This small adapter accepts already-decoded tool input; an MCP schema can describe `path` as a string, `args` as a JSON array, and `value` as any JSON value.
 
 ```js
 import { resolveCall } from "ai-vision";
 
-const seenKinds = new Set();
+/** One `call` tool for one agent session. */
+export function createCallTool(root) {
+    const seenKinds = new Set();
 
-export async function callTool(input, root = model) {
-    const path = typeof input.path === "string" ? input.path : "";
-    const answer = await resolveCall(root, {
-        path,
-        ...(Array.isArray(input.args) ? { args: input.args } : {}),
-        ...(Object.prototype.hasOwnProperty.call(input, "value") ? { value: input.value } : {}),
-        ...(input.hints ? { hints: input.hints } : {}),
-        ...(typeof input.maxLength === "number" ? { maxLength: input.maxLength } : {}),
-    }, seenKinds);
+    return async function callTool(input) {
+        const { hint, ...answer } = await resolveCall(root, {
+            path: typeof input.path === "string" ? input.path : "",
+            ...(Array.isArray(input.args) ? { args: input.args } : {}),
+            ...(Object.hasOwn(input, "value") ? { value: input.value } : {}),
+            ...(input.hints ? { hints: input.hints } : {}),
+            ...(typeof input.maxLength === "number" ? { maxLength: input.maxLength } : {}),
+        }, seenKinds);
 
-    const blocks = [{ type: "text", text: JSON.stringify(answer.result ?? { error: answer.error }) }];
-    if (answer.hint) blocks.push({ type: "text", text: answer.hint.text });
-    return blocks;
+        const content = [];
+        if (answer.result?.type === "image" && typeof answer.result.data === "string") {
+            const { type, data, mimeType, ...details } = answer.result;
+            content.push({ type, data, mimeType });
+            answer.result = details;
+        }
+        // The whole envelope, not only `result`: a cut value (`truncated`, `shown`, `total`), a
+        // `warning` or an error `code` that the agent does not see looks like a complete answer.
+        content.push({ type: "text", text: JSON.stringify(answer) });
+        if (hint) content.push({ type: "text", text: hint.text });
+        return { content, isError: answer.error !== undefined };
+    };
 }
+
+const callTool = createCallTool(model);
 ```
+
+`callTool({ path: "greet", args: ["Ada"] })` answers `{"path":"greet","result":"hello, Ada!"}`. A method that returns nothing answers `"result":null`.
 
 A generalized description for that tool is:
 
@@ -209,6 +223,12 @@ Each `IAiMember` has:
 | `group` | Optional key of a shared member group (see [Hints and the session set](#hints-and-the-session-set)). It crosses `remote`. |
 
 The resolver awaits every hop, including async properties and calls. Discovery metadata is synchronous: `members`, `index`, `provide`, and `restricted` are called synchronously (while `children` and `summarize` may be async). A descriptor member must be declared, unless a live `children()` segment authorizes that child; plain values without descriptors allow ordinary property access.
+
+A name in brackets follows the same rule. On a described node without `index()`, `node["title"]` is the declared member `title`, and a declared name that cannot be written after a dot (`node["my-name"]`) is read this way. Brackets only read: to call a method or assign a property, write its name after a dot.
+
+Names that belong to the JavaScript object system and not to the app are refused everywhere in a path: `__proto__`, constructors, the `prototype` of a function, and what every object or function inherits. Data or members of your own with such a name are not affected.
+
+Give arguments once. Literals in the path (`save(5)`) together with a different `args` are an error, and nothing is called.
 
 ### Member help
 
@@ -351,7 +371,8 @@ Events since your last call:
 ```
 
 If the cursor fell off the ring, the block starts with `Older events were dropped from the log;
-read events.recent() for what is still held.`
+read events.recent() for what is still held.` Both lines name `events.recent()`; when your model
+keeps the log at another path, set it with `new EventLog({ recentPath: "log.recent()" })`.
 
 ### Remote version and signals
 
@@ -377,6 +398,14 @@ before 1.4.0. The message is never rewritten; showing the code to the agent (for
 `Error [rejected]: …`) is the host's choice. `errCode(error)` is the helper the resolver uses,
 exported next to `errMessage(error)`. Codes survive a remote hop too (see
 [Remote contract](#remote-contract)).
+
+`resolveCall` answers with an envelope also when a descriptor itself fails: a `restricted()`,
+`children()`, `help()` or `summarize()` that throws. What the agent asked for comes first:
+
+- The value could not be reached or read: `error`, as above.
+- A call ran, but its result could not be read: `result` is `{ kind, note }` and `warning` says so. It is not an
+  `error`, because an agent would repeat the action.
+- Only the hint failed: the answer without `hint`, and a `warning`. On a failed call the hint is left out silently.
 
 ### Versioning, timeouts, and results
 

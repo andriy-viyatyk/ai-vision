@@ -26,6 +26,9 @@ export interface IEventLogOptions {
     /** The host's own origin name. Entries with a different `origin` are rendered with an
      *  attribution suffix, so text written by an untrusted remote is always labelled. Default "host". */
     readonly hostOrigin?: string;
+    /** The call the formatted text names for reading retained events. Set it to the path the
+     *  host's model really has. Default "events.recent()". */
+    readonly recentPath?: string;
 }
 
 export type IAiHostSignal =
@@ -40,6 +43,7 @@ export const AI_VISION_HOST_SIGNAL = "__aiVisionHostSignal";
 export class EventLog {
     private readonly cap: number;
     private readonly hostOrigin: string;
+    private readonly recentPath: string;
     private readonly entries: IAiEvent[] = [];
     private readonly listeners = new Set<(entry: IAiEvent) => void>();
     private nextSeq = 1;
@@ -48,6 +52,7 @@ export class EventLog {
         const requestedCap = options.cap ?? 200;
         this.cap = Number.isFinite(requestedCap) ? Math.max(1, Math.floor(requestedCap)) : 200;
         this.hostOrigin = options.hostOrigin ?? "host";
+        this.recentPath = options.recentPath ?? "events.recent()";
     }
 
     public get count(): number {
@@ -111,13 +116,13 @@ export class EventLog {
         const shownEntries = unseen.entries.slice(unseen.entries.length - shownCount);
         const lines: string[] = [];
         if (unseen.dropped) {
-            lines.push("Older events were dropped from the log; read events.recent() for what is still held.");
+            lines.push("Older events were dropped from the log; read " + this.recentPath + " for what is still held.");
         }
         lines.push("Events since your last call:");
         for (const entry of shownEntries) lines.push("  [seq " + entry.seq + "] " + this.render(entry));
         const earlier = unseen.entries.length - shownCount;
         if (earlier > 0) {
-            lines.push("+" + earlier + " earlier " + (earlier === 1 ? "event" : "events") + "; read events.recent().");
+            lines.push("+" + earlier + " earlier " + (earlier === 1 ? "event" : "events") + "; read " + this.recentPath + ".");
         }
         return {
             text: lines.join("\n"),

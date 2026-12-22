@@ -7,6 +7,11 @@
 
 export type ArgumentType = "string" | "number" | "boolean" | "object" | "array" | "function";
 
+/** Longest text of one value in a message; the rest is given as a length. */
+const MAX_VALUE_TEXT = 120;
+/** Longest list of valid values in a message; the rest is counted. */
+const MAX_CHOICES_TEXT = 1_500;
+
 type ChoiceProvider = readonly unknown[] | (() => readonly unknown[]);
 
 export interface ArgumentRule<T = unknown> {
@@ -252,10 +257,26 @@ function getChoices(provider: ChoiceProvider): readonly unknown[] {
 function formatChoices(choices: readonly unknown[], validValuesPath: string | undefined): string {
     if (choices.length === 0) return "(none)";
     if (choices.length > 12 && validValuesPath) return `read ${validValuesPath}`;
-    return choices.map(formatValue).join(", ");
+    let text = "";
+    for (let index = 0; index < choices.length; index++) {
+        const choice = formatValue(choices[index]);
+        if (index > 0 && text.length + choice.length > MAX_CHOICES_TEXT) {
+            return `${text}, … +${choices.length - index} more`;
+        }
+        text += index > 0 ? `, ${choice}` : choice;
+    }
+    return text;
 }
 
+/** A value as it appears in a message: enough to recognize it, never the whole of a long one. */
 function formatValue(value: unknown): string {
+    const text = serializeValue(value);
+    return text.length > MAX_VALUE_TEXT
+        ? `${text.slice(0, MAX_VALUE_TEXT)}… [${text.length} characters]`
+        : text;
+}
+
+function serializeValue(value: unknown): string {
     if (value === undefined) return "undefined";
     if (typeof value === "string") return JSON.stringify(value);
     try {

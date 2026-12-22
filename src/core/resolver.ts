@@ -1,5 +1,6 @@
 import { buildDescription, buildErrorHint, buildHelp, buildHint, buildMemberHelp, IHint } from "./hint.js";
 import { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
+import { assertAppName, callAdvice, isLiveChildMember, memberInBrackets, memberSegment, readItem, readMember } from "./node-access.js";
 import { formatPath, parsePath, PathSegment, PathSyntaxError } from "./path-parser.js";
 import { DEFAULT_MAX_LENGTH, shapeResult } from "./result-shaper.js";
 import { getAiVision, IAiMember, IAiVisionDescriptor } from "./types.js";
@@ -18,15 +19,20 @@ import type { IAiEventsBlock } from "./events.js";
  * - A node's `restricted()` text stops the walk; only `$help` and `$describe` are still answered.
  * - When a node has a descriptor, a member name must appear in `members` (or be a live child
  *   segment) — otherwise the error carries the member list, which is the self-correcting mechanism.
- *   Nodes without a descriptor (plain data) allow plain property access.
+ *   Nodes without a descriptor (plain data) allow plain property access. What a name may reach at
+ *   all, and when a name in brackets is a member name, is decided in `node-access.ts`.
+ * - A name in brackets is only read: it never calls a method and never assigns.
  * - Only the member the agent named is touched. Discovery uses `members`/`children()` only.
+ * - The caller always gets an envelope, also when code of the app throws outside a member: before
+ *   the result exists that is an `error`; afterwards it is a `warning` next to the result.
  */
 
 export type HintMode = "auto" | "always" | "never";
 
 export interface ICallRequest {
     path: string;
-    /** Arguments for the last segment when it is a call; overrides inline `()` literals. */
+    /** Arguments for the last segment when it is a call. Inline `()` literals next to different
+     *  `args` are refused, and nothing is called. */
     args?: unknown[];
     /** Assign to the last segment (a writable property). */
     value?: unknown;
@@ -75,13 +81,35 @@ interface ErrorAtOptions {
 
 export async function resolveCall(root: unknown, request: ICallRequest, seenKinds: SeenKinds = new Set()): Promise<ICallResult> {
     const path = request.path ?? "";
+    const walked: PathSegment[] = [];
+    try {
+        return await walkPath(root, path, request, seenKinds, walked);
+    } catch (error) {
+        return failure(path, error, walked);
+    }
+}
+
+/** The envelope for code of the app that threw outside a member: a descriptor, a gate, a help text. */
+function failure(path: string, error: unknown, walked: readonly PathSegment[]): ICallResult {
+    const code = errCode(error);
+    return { path, error: errMessage(error), ...(code ? { code } : {}), resolvedUpTo: formatPath(walked) };
+}
+
+/** @param walked filled as the walk proceeds, so `resolveCall` can say how far it came. */
+async function walkPath(
+    root: unknown,
+    path: string,
+    request: ICallRequest,
+    seenKinds: SeenKinds,
+    walked: PathSegment[],
+): Promise<ICallResult> {
     const hintMode = request.hints ?? "auto";
     let segments: PathSegment[];
     try {
         segments = parsePath(path);
     } catch (error) {
         const message = error instanceof PathSyntaxError ? error.message : errMessage(error);
-        const hint = await nodeHint("", root, seenKinds, hintMode);
+        const { hint } = await nodeHint("", root, seenKinds, hintMode);
         return { path, error: `Invalid path: ${message}`, resolvedUpTo: "", ...(hint ? { hint } : {}) };
     }
 
@@ -90,11 +118,22 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
     if (hasValue && request.args) {
         return { path, error: "\"args\" and \"value\" are mutually exclusive: call a method, or assign a property, not both." };
     }
+    // Everything the request itself makes impossible is refused here, before the path runs a call.
+    const target = segments.at(-1);
+    if (hasValue && (!target || target.type === "call" || target.type === "index")) {
+        return { path, error: "\"value\" needs a path ending in a writable property name." };
+    }
+    if (request.args && !target) {
+        return { path, error: "\"args\" needs a path ending in a method." };
+    }
+    if (request.args && target?.type === "call" && target.args.length > 0 && !sameArguments(target.args, request.args)) {
+        return { path, error: "Different arguments are given in the path and in \"args\". Nothing was called. Write the path without them and pass them in \"args\"." };
+    }
 
     let current: unknown = root;
-    const walked: PathSegment[] = [];
     let argumentWarning: string | undefined;
     let walkedContainsCall = false;
+    let endsInCall = false;
     /** The declared member the last walked segment named (not called), for `<member>.$help`. */
     let lastMember: IAiMember | undefined;
 
@@ -129,20 +168,26 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
 
         const restricted = descriptor?.restricted?.();
         if (restricted) {
-            return { path, error: restricted, resolvedUpTo: formatPath(walked), hint: await nodeHint(formatPath(walked), current, seenKinds, hintMode, walkedContainsCall) };
+            const { hint } = await nodeHint(formatPath(walked), current, seenKinds, hintMode, { walkedContainsCall });
+            return { path, error: restricted, resolvedUpTo: formatPath(walked), ...(hint ? { hint } : {}) };
         }
 
         let invokedCall = false;
         let nextMember: IAiMember | undefined;
+        let step: PathSegment = segment;
         try {
-            if (segment.type === "index") {
-                const next = indexInto(current, descriptor, segment.key);
+            const bracketName = segment.type === "index"
+                ? await memberInBrackets(current, descriptor, segment.key)
+                : undefined;
+            if (segment.type === "index" && bracketName === undefined) {
+                const next = readItem(current, descriptor, segment.key);
                 if (next === undefined) {
                     return await errorAt(path, walked, current, seenKinds, hintMode, `No item ${JSON.stringify(segment.key)} in "${formatPath(walked) || "(root)"}".`, {}, walkedContainsCall);
                 }
                 current = await next;
             } else {
-                const name = segment.name;
+                const name = segment.type === "index" ? bracketName! : segment.name; // the branch above took the items
+                step = segment.type === "index" ? memberSegment(name) : segment;
                 if (current === null || current === undefined || (typeof current !== "object" && typeof current !== "function")) {
                     return await errorAt(path, walked, current, seenKinds, hintMode, `"${formatPath(walked)}" is a primitive value; it has no member "${name}".`, {}, walkedContainsCall);
                 }
@@ -152,6 +197,7 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
                 }
 
                 if (isLast && hasValue && segment.type === "member") {
+                    assertAppName(current, name);
                     if (descriptor && !member?.writable) {
                         return await errorAt(path, walked, current, seenKinds, hintMode, `"${name}" is not writable on ${descriptor.kind}.`, { forceMembers: true }, walkedContainsCall);
                     }
@@ -179,8 +225,7 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
                 }
 
                 const target = current;
-                const provided = descriptor?.provide?.(name);
-                let value: unknown = provided ? provided.value : (target as Record<string, unknown>)[name];
+                let value = readMember(target, descriptor, name);
                 if (isLast && request.args && member?.kind === "property") {
                     argumentWarning = noArgumentsWarning(name, request.args, name);
                 }
@@ -192,6 +237,11 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
                     value = (value as (...a: unknown[]) => unknown).apply(target, args);
                     invokedCall = true;
                 } else if (typeof value === "function" && member?.kind === "method") {
+                    if (isLast && request.args && bracketName !== undefined) {
+                        // Hosts classify a call by its path, and a path that ends in brackets is a read.
+                        const advice = step.type === "member" ? ` Call it as "${formatPath([...walked, step])}".` : "";
+                        return await errorAt(path, walked, current, seenKinds, hintMode, `Nothing was called: a name in brackets is only read.${advice}`, {}, walkedContainsCall);
+                    }
                     if (isLast && request.args) {
                         value = (value as (...a: unknown[]) => unknown).apply(target, request.args);
                         invokedCall = true;
@@ -200,11 +250,11 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
                         // ordinary methods retain the existing uncalled-method description.
                     } else if (!isLast && segments[i + 1].type === "help") {
                         // `<method>.$help`: prose, like every other `$help`.
-                        walked.push(segment);
+                        walked.push(step);
                         return { path, result: buildMemberHelp(formatPath(walked), member) };
                     } else {
                         // Naming a method without calling it: describe it rather than invoking it.
-                        walked.push(segment);
+                        walked.push(step);
                         const help = member.help?.trim();
                         return {
                             path,
@@ -213,77 +263,95 @@ export async function resolveCall(root: unknown, request: ICallRequest, seenKind
                                 signature: member.signature ?? `${name}()`,
                                 summary: member.summary,
                                 ...(help ? { help } : {}),
-                                note: `Call it as "${formatPath(walked)}()" (or pass "args").`,
+                                note: callAdvice(formatPath(walked)),
                             },
                         };
                     }
                 }
                 current = await value;
-                nextMember = segment.type === "member" && !invokedCall ? member : undefined;
+                nextMember = segment.type !== "call" && !invokedCall ? member : undefined;
             }
         } catch (error) {
             return await errorAt(path, walked, current, seenKinds, hintMode, errMessage(error), { code: errCode(error) }, walkedContainsCall);
         }
         walkedContainsCall ||= invokedCall;
         lastMember = nextMember;
-        walked.push(segment);
+        endsInCall = invokedCall;
+        walked.push(step);
     }
 
-    if (hasValue) {
-        return { path, error: "\"value\" needs a path ending in a writable property name." };
+    let shaped: ReturnType<typeof shapeResult> | undefined;
+    let shapingError: unknown;
+    try {
+        shaped = await shapeResolvedResult(current, maxLength);
+    } catch (error) {
+        shapingError = error;
     }
-    if (segments.length === 0 && request.args) {
-        return { path, error: "\"args\" needs a path ending in a method." };
+    const { hint, warning: hintWarning } = await nodeHint(formatPath(walked), current, seenKinds, hintMode, { walkedContainsCall });
+    let resultWarning: string | undefined;
+    if (!shaped) {
+        // The value cannot be shown. For a read that is the answer. After a call the action is done,
+        // and an agent that got an error would repeat it.
+        if (!endsInCall) return { ...failure(path, shapingError, walked.slice(0, -1)), ...(hint ? { hint } : {}) };
+        resultWarning = `The call ran, but its result could not be read: ${errMessage(shapingError)}`;
+        shaped = { result: { kind: hint?.kind ?? "unreadable", note: resultWarning } };
     }
-
-    const shaped = await shapeResolvedResult(current, maxLength);
-    const hint = await nodeHint(formatPath(walked), current, seenKinds, hintMode, walkedContainsCall);
+    const warning = [argumentWarning, resultWarning, hintWarning].filter(Boolean).join("\n");
     return {
         path,
         ...shaped,
-        ...(argumentWarning ? { warning: argumentWarning } : {}),
+        ...(warning ? { warning } : {}),
         ...(hint ? { hint } : {}),
     };
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────────────────────────
 
-function indexInto(current: unknown, descriptor: IAiVisionDescriptor | undefined, key: string | number): unknown {
-    if (descriptor?.index) return descriptor.index(key);
-    if (Array.isArray(current)) return typeof key === "number" ? current[key] : undefined;
-    if (current && typeof current === "object") return (current as Record<string, unknown>)[String(key)];
-    return undefined;
+/** Inline arguments are JSON literals, so equal JSON is equal arguments. */
+function sameArguments(inline: readonly unknown[], args: readonly unknown[]): boolean {
+    try {
+        return JSON.stringify(inline) === JSON.stringify(args);
+    } catch {
+        return false; // a value JSON cannot hold was not written in the path
+    }
 }
 
-/** `children()` may list `.grouped` or `.editor` — those names are valid even if not in `members`. */
-async function isLiveChildMember(descriptor: IAiVisionDescriptor, name: string): Promise<boolean> {
-    const children = await descriptor.children?.() ?? [];
-    return children.some(child => child.segment === `.${name}` || child.segment.startsWith(`.${name}(`));
+interface NodeHintOptions {
+    readonly walkedContainsCall?: boolean;
+    /** The hint of an error about this node's members (`buildErrorHint`). */
+    readonly forError?: boolean;
 }
 
+/**
+ * The hint for a node, recorded in the session set once it is built. A hint is an extra: when code
+ * of the app fails while it is built, the answer goes out without it and `warning` says so.
+ */
 async function nodeHint(
     path: string,
     node: unknown,
     seenKinds: SeenKinds,
     mode: HintMode,
-    walkedContainsCall = false,
-): Promise<IHint | undefined> {
-    if (mode === "never") return undefined;
-    const descriptor = getAiVision(node);
-    if (!descriptor) return undefined;
-    const includeMembers = mode === "always" || !seenKinds.has(descriptor.kind);
-    // "always" prints every shared member group in full.
-    const seen = mode === "always" ? undefined : seenKinds;
-    seenKinds.add(descriptor.kind);
-    const identity = descriptor.identity?.();
-    const hintPath = identity ?? (walkedContainsCall ? "" : path);
-    return recordGroups(await buildHint(hintPath, descriptor, includeMembers, walkedContainsCall && !identity, seen), seenKinds);
-}
-
-/** Record the member groups a hint printed in full, as hosts do with `IHint.groups`. */
-function recordGroups(hint: IHint, seenKinds: SeenKinds): IHint {
-    for (const key of hint.groups ?? []) seenKinds.add(key);
-    return hint;
+    options: NodeHintOptions = {},
+): Promise<{ readonly hint?: IHint; readonly warning?: string }> {
+    if (mode === "never") return {};
+    try {
+        const descriptor = getAiVision(node);
+        if (!descriptor) return {};
+        const includeMembers = mode === "always" || !seenKinds.has(descriptor.kind);
+        // "always" prints every shared member group in full.
+        const seen = mode === "always" ? undefined : seenKinds;
+        const identity = descriptor.identity?.();
+        const hintPath = identity ?? (options.walkedContainsCall ? "" : path);
+        const relativeChildren = !!options.walkedContainsCall && !identity;
+        const build = options.forError ? buildErrorHint : buildHint;
+        const hint = await build(hintPath, descriptor, includeMembers, relativeChildren, seen);
+        // Hosts that keep the set themselves record the same two from `IHint`.
+        seenKinds.add(descriptor.kind);
+        for (const key of hint.groups ?? []) seenKinds.add(key);
+        return { hint };
+    } catch (error) {
+        return { warning: `The hint for this node could not be built: ${errMessage(error)}` };
+    }
 }
 
 async function errorAt(
@@ -297,9 +365,10 @@ async function errorAt(
     walkedContainsCall = false,
 ): Promise<ICallResult> {
     const resolvedUpTo = formatPath(walked);
-    const descriptor = getAiVision(node);
+    // Asked only for an unknown name: a descriptor that throws must not replace the error at hand.
+    const descriptor = options.unknownMember ? getAiVision(node) : undefined;
     const exactSuggestion = descriptor && options.unknownMember
-        ? descriptor.suggest?.(options.unknownMember)?.replace(/\s*[\r\n]+\s*/g, " ").trim() || undefined
+        ? hostSuggestion(descriptor, options.unknownMember)
         : undefined;
     const suggestions = !exactSuggestion && descriptor && options.unknownMember
         ? findMemberSuggestions(options.unknownMember, descriptor.members)
@@ -314,28 +383,17 @@ async function errorAt(
         return { path, error, ...code, resolvedUpTo };
     }
 
-    const hint = options.forceMembers
-        ? await errorNodeHint(resolvedUpTo, node, seenKinds, mode, walkedContainsCall)
-        : await nodeHint(resolvedUpTo, node, seenKinds, mode, walkedContainsCall);
+    const { hint } = await nodeHint(resolvedUpTo, node, seenKinds, mode, { walkedContainsCall, forError: options.forceMembers });
     return { path, error, ...code, resolvedUpTo, ...(hint ? { hint } : {}) };
 }
 
-async function errorNodeHint(
-    path: string,
-    node: unknown,
-    seenKinds: SeenKinds,
-    mode: HintMode,
-    walkedContainsCall = false,
-): Promise<IHint | undefined> {
-    if (mode === "never") return undefined;
-    const descriptor = getAiVision(node);
-    if (!descriptor) return undefined;
-    const includeMembers = mode === "always" || !seenKinds.has(descriptor.kind);
-    const seen = mode === "always" ? undefined : seenKinds;
-    seenKinds.add(descriptor.kind);
-    const identity = descriptor.identity?.();
-    const hintPath = identity ?? (walkedContainsCall ? "" : path);
-    return recordGroups(await buildErrorHint(hintPath, descriptor, includeMembers, walkedContainsCall && !identity, seen), seenKinds);
+/** The app's own suggestion for an unknown name; one that throws leaves the fuzzy match to answer. */
+function hostSuggestion(descriptor: IAiVisionDescriptor, name: string): string | undefined {
+    try {
+        return descriptor.suggest?.(name)?.replace(/\s*[\r\n]+\s*/g, " ").trim() || undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 async function shapeResolvedResult(value: unknown, maxLength: number): Promise<ReturnType<typeof shapeResult>> {

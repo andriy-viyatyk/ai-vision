@@ -10,6 +10,7 @@ import {
     parsePath,
     shapeResult,
 } from "../core/index.js";
+import { assertAppName, isLiveChildMember, memberInBrackets, memberSegment, readItem, readMember } from "../core/node-access.js";
 import type {
     IAiHostSignal,
     IAiElementDeclaration,
@@ -146,6 +147,7 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
                 const member = descriptor?.members.find(item => item.name === last.name);
                 if (descriptor && !member) throw new Error('"' + last.name + '" is not a declared member of ' + descriptor.kind + ".");
                 if (descriptor && !member?.writable) throw new Error('"' + last.name + '" is not writable on ' + descriptor.kind + ".");
+                assertAppName(parent, last.name);
                 const currentValue = (parent as Record<string, unknown>)[last.name];
                 const incomingIsStructured = typeof request.value === "object" && request.value !== null;
                 const valueToAssign = incomingIsStructured && typeof currentValue === "string"
@@ -312,13 +314,6 @@ function resolveHelp(descriptor: IAiVisionDescriptor, onWarning: (message: strin
     }
 }
 
-function readMember(target: unknown, descriptor: IAiVisionDescriptor | undefined, name: string): unknown {
-    const provided = descriptor?.provide?.(name);
-    if (provided) return provided.value;
-    if (!target || (typeof target !== "object" && typeof target !== "function")) return undefined;
-    return (target as Record<string, unknown>)[name];
-}
-
 async function resolvePath(root: unknown, path: string | ParsedPath): Promise<unknown> {
     const segments = typeof path === "string" ? parsePath(path) : path;
     let current: unknown = root;
@@ -337,29 +332,38 @@ async function resolvePath(root: unknown, path: string | ParsedPath): Promise<un
         }
         const restricted = descriptor?.restricted?.();
         if (restricted) throw new Error(restricted);
+        let name: string;
         if (segment.type === "index") {
-            current = await indexInto(current, descriptor, segment.key);
-            if (current === undefined) {
-                throw new Error("No item " + JSON.stringify(segment.key) + ' in "' + (formatPath(walked) || "(root)") + '".');
+            // A `Map` is a collection: its keys are items also when the map itself is described.
+            const items = !descriptor?.index && current instanceof Map ? current : undefined;
+            const bracketName = items ? undefined : await memberInBrackets(current, descriptor, segment.key);
+            if (bracketName === undefined) {
+                current = await (items ? items.get(segment.key) : readItem(current, descriptor, segment.key));
+                if (current === undefined) {
+                    throw new Error("No item " + JSON.stringify(segment.key) + ' in "' + (formatPath(walked) || "(root)") + '".');
+                }
+                walked.push(segment);
+                continue;
             }
-            walked.push(segment);
-            continue;
+            name = bracketName;
+        } else {
+            name = segment.name;
         }
         if (!current || (typeof current !== "object" && typeof current !== "function")) {
             throw new Error('"' + formatPath(walked) + '" is a primitive value.');
         }
-        const member = descriptor?.members.find(item => item.name === segment.name);
-        if (descriptor && !member && !await liveChild(descriptor, segment.name)) {
-            throw new Error('"' + segment.name + '" is not a declared member of ' + descriptor.kind + ".");
+        const member = descriptor?.members.find(item => item.name === name);
+        if (descriptor && !member && !await isLiveChildMember(descriptor, name)) {
+            throw new Error('"' + name + '" is not a declared member of ' + descriptor.kind + ".");
         }
-        const value = readMember(current, descriptor, segment.name);
+        const value = readMember(current, descriptor, name);
         if (segment.type === "call") {
-            if (typeof value !== "function") throw new Error('"' + segment.name + '" is not callable.');
+            if (typeof value !== "function") throw new Error('"' + name + '" is not callable.');
             current = await (value as (...args: unknown[]) => unknown).apply(current, segment.args);
         } else {
             current = value;
         }
-        walked.push(segment);
+        walked.push(segment.type === "index" ? memberSegment(name) : segment);
     }
     return current;
 }
@@ -384,23 +388,6 @@ async function invokePath(root: object, path: string, args: readonly unknown[]):
 function assertNotRestricted(node: unknown): void {
     const restricted = getAiVision(node)?.restricted?.();
     if (restricted) throw new Error(restricted);
-}
-
-async function indexInto(
-    current: unknown,
-    descriptor: IAiVisionDescriptor | undefined,
-    key: string | number,
-): Promise<unknown> {
-    if (descriptor?.index) return await descriptor.index(key);
-    if (Array.isArray(current)) return typeof key === "number" ? current[key] : undefined;
-    if (current instanceof Map) return current.get(key);
-    if (current && typeof current === "object") return (current as Record<string, unknown>)[String(key)];
-    return undefined;
-}
-
-async function liveChild(descriptor: IAiVisionDescriptor, name: string): Promise<boolean> {
-    const children = await descriptor.children?.() ?? [];
-    return children.some(child => child.segment === "." + name || child.segment.startsWith("." + name + "("));
 }
 
 function shapedSuccess(value: unknown, maxLength: number | undefined): IAiRemoteResponse {

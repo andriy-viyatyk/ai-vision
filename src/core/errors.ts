@@ -7,8 +7,12 @@ export function errMessage(e: unknown, fallback = "Unexpected error"): string {
     const message = (e as { message?: unknown } | null | undefined)?.message;
     if (typeof message === "string" && message.trim()) return message;
     if (e === null || e === undefined) return fallback;
-    const text = String(e);
-    return text && text !== "[object Object]" ? text : fallback;
+    try {
+        const text = String(e);
+        return text && text !== "[object Object]" ? text : fallback;
+    } catch {
+        return fallback; // an object that has no text form, e.g. one without a prototype
+    }
 }
 
 /**

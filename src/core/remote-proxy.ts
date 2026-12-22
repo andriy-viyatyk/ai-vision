@@ -6,6 +6,7 @@ import type {
     IAiVisionDescriptor,
 } from "./types.js";
 import type { IAiChild } from "./types.js";
+import { assertRemoteName, IDENTIFIER } from "./node-access.js";
 import type {
     IAiMemberShape,
     IAiNodeShape,
@@ -28,10 +29,9 @@ export interface IRemoteProxyOptions {
 type RemoteSender = (request: IAiRemoteRequest) => Promise<IAiRemoteResponse>;
 type RemoteNode = IAiVisible & { readonly __aiVisionPath?: string };
 
-/** Terminal path segments a remote model must not shadow with a member of its own. */
-const TERMINAL_MEMBER_NAMES = new Set(["$help", "$describe"]);
-
-const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** Names a remote model cannot declare: terminal path segments, which a member of its own would
+ *  shadow, and the prototype of the proxy object. */
+const RESERVED_MEMBER_NAMES = new Set(["$help", "$describe", "__proto__"]);
 
 export const STALE_REMOTE_SHAPE_MESSAGE = "The remote model's shape changed since this reference was built; read its path again to pick up the new one.";
 
@@ -117,6 +117,7 @@ export function createRemoteProxy(
         const member = members.find(item => item.name === name);
         if (!member) {
             if (!nodeShape.hasChildren) return undefined;
+            assertRemoteName(name);
             return {
                 value: sendRequest({
                     action: "ai:get",
@@ -197,6 +198,7 @@ export function createRemoteProxy(
         key: string | number,
         declaredTimeoutMs: number | undefined,
     ): IAiVisible | Promise<unknown> {
+        assertRemoteName(key);
         const itemPath = appendIndex(path, key);
         if (!nodeShape.item) {
             return sendRequest({
@@ -255,7 +257,7 @@ function sanitizeMembers(
     const seen = new Set<string>();
     const valid: IAiMemberShape[] = [];
     for (const member of members ?? []) {
-        if (!member || typeof member.name !== "string" || !IDENTIFIER.test(member.name) || TERMINAL_MEMBER_NAMES.has(member.name)) {
+        if (!member || typeof member.name !== "string" || !IDENTIFIER.test(member.name) || RESERVED_MEMBER_NAMES.has(member.name)) {
             onWarning(`Ignoring invalid remote member name ${JSON.stringify(member?.name)}.`);
             continue;
         }
