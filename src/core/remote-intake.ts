@@ -147,10 +147,11 @@ class ShapeParser {
         const valid: RawRecord[] = [];
         for (const member of raw) {
             const name = isRecord(member) ? member.name : undefined;
-            if (!isRecord(member) || typeof name !== "string" || !IDENTIFIER.test(name)
-                || name.length > REMOTE_LIMITS.name || RESERVED_MEMBER_NAMES.has(name)) {
+            const known = isRecord(member) && typeof name === "string" && name.length <= REMOTE_LIMITS.name && !RESERVED_MEMBER_NAMES.has(name);
+            if (!known || !IDENTIFIER.test(name)) {
                 this.onWarning(`Ignoring invalid remote member name ${preview(name)}.`);
-                continue;
+                // No path from here names it. With a caution it is kept, hidden, so that nothing reads it as an item.
+                if (!known || oneLine(name) !== name || member.kind !== "property" || member.node || !line(member.caution, REMOTE_LIMITS.caution)) continue;
             }
             if (member.kind !== "property" && member.kind !== "method") {
                 this.onWarning(`Ignoring remote member "${name}" with invalid kind.`);
@@ -177,7 +178,7 @@ class ShapeParser {
             ...optional("signature", line(raw.signature, REMOTE_LIMITS.signature)),
             ...optional("caution", line(raw.caution, REMOTE_LIMITS.caution)),
             ...optional("writable", typeof raw.writable === "boolean" ? raw.writable : undefined),
-            ...optional("hidden", raw.hidden === true ? true : undefined),
+            ...optional("hidden", raw.hidden === true || !IDENTIFIER.test(raw.name as string) ? true : undefined),
             ...optional("help", paragraphs(raw.help, REMOTE_LIMITS.help)),
             ...optional("group", line(raw.group, REMOTE_LIMITS.name)),
             ...optional("indexable", raw.indexable === true ? true : undefined),

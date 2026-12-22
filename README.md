@@ -198,7 +198,7 @@ Every exposed node carries `aiVision: IAiVisionDescriptor`:
 | `childrenMore` | Optional text for the `… +N more` line, replacing the default advice, e.g. naming a list or search method. |
 | `overview` | Compact first-step map, shown in the hint of the root and in the node's `$help`. |
 | `help` | Long-form text, or a synchronous function returning it, for `<path>.$help`. |
-| `identity` | Optional synchronous function returning the node's canonical root-relative path. **Give it to nodes that your app wraps in a new object at each access:** search, approval and `expose` recognize a node by it. |
+| `identity` | Optional synchronous function returning the node's canonical root-relative path. **Give it to nodes that your app wraps in a new object at each access:** search, approval and `expose` recognize a node by it. Use a key that stays with the node, as text (`rows["12"]`): a number (`rows[12]`) counts as a position, where another node may be tomorrow. |
 | `children` | Optional synchronous or async live child listing; it must be cheap and side-effect free. |
 | `origin` | Optional short name of who wrote this node, when it is not the host, e.g. `page`. The first line of its hint and `$help` and its search results end in `[written by the page]`. `createRemoteProxy` sets it. |
 | `restricted` | Optional synchronous gate. While it returns text, the node is still listed, shown and explained by `$help`, but nothing beneath it resolves. |
@@ -235,13 +235,13 @@ A path means the same in `resolveCall`, in a model behind `expose` and in `helpS
 
 On a node with a descriptor, a name must be declared in `members` or be listed by `children()`. The declaration also decides what can be done with it: `()` or `args` call a `method`, never a `property`, and `value` assigns only a `writable` property. A child that is listed with a call, such as `.find("x")`, is a method.
 
-A name in brackets follows the same rule. On a described node without `index()`, `node["title"]` is the declared member `title`, and a declared name that cannot be written after a dot (`node["my-name"]`) is read this way. Items of an array or a `Map` that carries a descriptor need no `index()`. Brackets only read: to call a method or assign a property, write its name after a dot. When the root itself has items, a path starts with one: `[0].title`.
+A name in brackets follows the same rule. On a described node without `index()`, `node["title"]` is the declared member `title`, and a declared name that cannot be written after a dot (`node["my-name"]`) is read this way. Items of an array or a `Map` that carries a descriptor need no `index()`. Brackets only read: to call a method or assign a property, write its name after a dot. A model behind `expose` also refuses to read a member with a `caution` in brackets, because its host may take the name for an item. When the root itself has items, a path starts with one: `[0].title`.
 
 A method that is only named is described, and nothing can follow it but `$help` or `$describe`: `save.x` is an error that says to call it first.
 
 Names that belong to the JavaScript object system and not to the app are refused everywhere in a path: `__proto__`, constructors, the `prototype` of a function, and what every object or function inherits. Data or members of your own with such a name are not affected.
 
-Give arguments once. Literals in the path (`save(5)`) together with a different `args` are an error, and nothing is called. A request with `args` never ends silently without a call: where there is no method it is an error, and on a value that can be read the answer is the value with a `warning`.
+Give arguments once. Literals in the path (`save(5)`) together with a different `args` are an error, and nothing is called. A request with `args` never ends silently without a call: where there is no method it is an error, and on a value that can be read the answer is the value with a `warning`. `$help` and `$describe` say in a `warning` that they ignored `args` or `value`.
 
 ### Checking arguments
 
@@ -392,11 +392,11 @@ Nothing is asked about a request that cannot work: an unknown member or a proper
 
 | Field | Meaning |
 |---|---|
-| `text` | The action on one line for a dialog, at most `APPROVAL_TEXT_LIMIT` (600) characters. Long arguments are shortened, with a mark; `args` and `value` have them in full |
+| `text` | The action on one line for a dialog. **The action, the name of the member, its author and its `caution` are always there in full**, whatever the agent or a remote writes. The way to the node, the arguments, the value and the summary are shortened, with a mark, to `APPROVAL_TEXT_LIMIT` (600) characters in all; only a very long `caution` makes it longer. `args` and `value` have everything. Characters that nobody would see, or that change the order of the text, are shown by number (`\u200b`) |
 | `action` | `call`, `write` or `read` |
 | `key` | What to remember for "always allow this". See below |
 | `path`, `canonicalPath` | The member without its arguments: as the agent wrote it (`pages[0].close`), and from the nearest `identity()` (`pages["a1"].close`) |
-| `kind`, `member` | The kind of the node, and the member as you declared it: its `caution`, and any field you added, for a policy of your own |
+| `kind`, `member` | The kind of the node, and the member as you declared it: its `caution`, and [any field you added](#fields-of-your-own), for a policy of your own |
 | `origin` | Who wrote the node, when it is not your app: `page`, or `remote` when `createRemoteProxy` got no name. **Absent means it is your own.** The texts in `member` are then theirs; in `text` they are in quotes, after the name of their author |
 | `args`, `value` | What is passed or assigned |
 
@@ -406,7 +406,8 @@ agent before the user did, let the hook return `false`, or a late "yes" still ru
 
 **`key`** is the same for the same action on the same member of the same node, whatever the arguments. It changes when the `caution` or the `origin` changes. It is absent
 where the place cannot be recognized again: below the result of a method, and behind a position such as `rows[0]` on a node without `identity()`. Do not offer "always"
-there. A page that is replaced by another one at the same place has the same key when both have the same `origin`, so put the author in it
+there. **A text that reads as a whole number (`rows["0"]`) counts as a position**, because many lists take it for one. So the items of a list with numeric ids have no "always"
+unless they have an `identity()` with the id as text; in a remote, where `identity()` is not known, use ids such as `row-12`. A page that is replaced by another one at the same place has the same key when both have the same `origin`, so put the author in it
 (`origin: "page example.com"`), or forget the keys when the remote changes.
 
 **After the answer** the library checks that what was approved is what runs, because the user may have thought for a while:
@@ -415,7 +416,7 @@ there. A page that is replaced by another one at the same place has the same key
 - The path must still lead to the same node, the member must be declared as before, and nothing on the way may be `restricted`. If the pages were reordered, `pages[0]` is
   another page. For this the properties and items on the way are read again; calls and members with a `caution` are not repeated.
 - In a remote, an item that is named by a number is compared by what a read of it shows, which takes a request before the question and one after it. If the
-  items show values that change all the time, let the list take a key too. Everything else in a remote is found by the remote when the request arrives.
+  items show values that change all the time, let the list take a key too. An item that cannot be read cannot be compared: then nobody is asked, and the call is an error. Everything else in a remote is found by the remote when the request arrives.
 
 If something is different, nothing is done, and the answer is an `error` with `reason: "changed"`. A node is recognized by being the same object or by its `identity()`. **If your app
 makes a new object for each access, give the node an `identity()`**; without one a replaced node cannot be noticed.
@@ -442,6 +443,21 @@ await classifyCall(notes, { path: "clear", args: [] });
 It reads the plain properties and items on the way, not the value at the end (in a remote that too, when it lies inside a property). Pass `{ approveReads: true }` when the hook has it. It is a forecast, and the app may change before the call:
 **to allow or refuse a call, use `approve`**, which decides at the moment it matters. For example, an app that only lets an agent read passes
 `approve: request => request.member?.readOnly === true || "This workspace is read-only."`, with `readOnly` as a field of its own on the methods that change nothing.
+
+#### Fields of your own
+
+A member may have more fields than `IAiMember`, and the hook and `classifyCall` give them back. They do not cross `remote`. In TypeScript, declare them once in your app:
+
+```ts
+import "ai-vision";
+
+declare module "ai-vision" {
+    interface IAiMember {
+        /** The method changes nothing. */
+        readonly readOnly?: boolean;
+    }
+}
+```
 
 ### Member help
 
@@ -593,8 +609,11 @@ value; the host then follows the keys itself, and asks again with the full path 
 was empty, a node inside plain data, or a node that a large model left out are not in it. When a path gets there, the remote answers a read with the shape of that node
 (`node`) instead of its value, and the host goes on from it with its own path. A remote that does this says `nodes: true` in its shape, and the host then
 sends `nodes: true` with `ai:get`. A host that changes shapes (a prefix for each `kind`, a warning in each `caution`) does the same with `node`
-in its `send`, or leaves `nodes` out of the shape to get none. What a **method** returns is always data in a remote, and so is the value of a property with a `caution`: each further
+in its `send`, or leaves `nodes` out of the shape to get none. What a **method** returns is always data in a remote, and so is the value of a property with a `caution`, also when it is `indexable`: each further
 request would run it again. `find("x").title` reads what a read of the result shows, and `find("x").save()` is refused. Return a path or a key to go on with.
+
+This has a price: a path through an item (`items[1].title`) takes two requests, one for what the item is and one for the value, and the first one reads the `node` members of the
+item. An approved call on an item that is named by its number takes five.
 
 A shape has at most 500 nodes in 16 levels, those nearest to the root, and `onWarning` of `expose` names the first one that is left out. The usual cause is a link
 back to a parent that is wrapped anew at each access; `identity` on both ends it.
@@ -602,7 +621,9 @@ back to a parent that is wrapped anew at each access; `identity` on both ends it
 **Old and new.** Both sides may run different versions of the package within schema major `1`, also 1.x and 2.x. Each side applies its own rules:
 a remote before 2.0 still answers a request that a host writes by hand for the inside of an undescribed value. A complete answer to a path into a
 cut method result needs 1.7 on both sides; with an older remote it is an error that says so. Nodes that are not in the shape need 2.0 on both sides; else
-every item is taken for one like the first, and `refresh()` is needed after an empty list was filled.
+every item is taken for one like the first, and `refresh()` is needed after an empty list was filled. A host of 1.x does not know `truncated`, so for a request without
+`maxLength` a cut list ends with the entry `{ kind: "truncated", note: "200 more items" }`. A remote of 1.x reads a member with a `caution` in brackets; the host asks its
+user about it when the shape has the member.
 
 **What the host accepts.** A remote is another party, so `createRemoteProxy` checks what it sends. It throws for a shape that is
 not usable (a wrong type, another schema major). Inside a usable shape it drops members and elements with an invalid or
@@ -674,7 +695,7 @@ the message.
 
 | `reason` | Meaning |
 |---|---|
-| `invalid-path`, `invalid-request` | The path cannot be parsed, or `args` or `value` do not fit it. Nothing was looked at |
+| `invalid-path`, `invalid-request` | The path cannot be parsed, `args` is not an array, or `args` or `value` do not fit the path. Nothing was looked at |
 | `unknown-member`, `no-item` | A node has no such member; a node or plain data has nothing under this key |
 | `not-callable`, `not-writable` | It is there, but a path cannot call it or assign to it |
 | `not-described` | `$help` or `$describe` of a value without a descriptor |

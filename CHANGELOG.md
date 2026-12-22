@@ -27,13 +27,19 @@ What changes, and how to upgrade:
   child is still a result.
 - **`validateCallArguments` types an optional argument as `T | undefined`.** It was `T`, so the compiler allowed `title.length` on an argument that was not
   given. *Upgrade:* handle `undefined` where the compiler says so. An empty list of choices refuses every value; it accepted any.
+- **`args` that is not an array is an error**, and nothing is called.
+- **The package root exports only what an app needs.** Removed: `buildHint`, `buildErrorHint`, `buildHelp`, `buildDescription`, `buildMemberHelp`, `formatMember`, `formatMembers`,
+  `findMemberSuggestions`, `formatSuggestions`, `noArgumentsWarning`, `runtimeType`, `isAiVisible`, `visibleMembers`, `memberGroupSeenKey` and `MEMBER_GROUP_SEEN_PREFIX`. *Upgrade:* `$help`, `$describe`,
+  `hint.text` and `hint.seen` of an answer have what they built, and `getAiVision(value)` tells whether a value is a node. All types stay.
+- **In a remote, the value of a property with a `caution` is data, also when it is `indexable`**, and `expose()` does not read it to describe it. Its items had members of their own, and each request for one
+  ran the getter again. *Upgrade:* return the items from a method, or declare the property as a `node` when reading it is harmless.
 
 New:
 
 - **Approval.** `resolveCall(root, request, seenKinds, { approve })` asks your app before each method call, each assignment and each read of a member with a
   `caution`. Only `true` lets it run; `false`, a text, an error or anything else denies it. The hook gets the action, a line of text for a dialog, a
-  key for "always allow this", the member, the arguments and, for a remote, who wrote it. After the answer the place is checked again, so what was approved is what
-  runs. Without the option nothing changes. See "Approval" in the README.
+  key for "always allow this", the member, the arguments and, for a remote, who wrote it. The text always has the action, the member, its author and its caution in full. After the answer
+  the place is checked again, so what was approved is what runs. Without the option nothing changes. See "Approval" in the README.
 - `classifyCall(root, request)` says before a call whether it would only read, call or assign, and with which member, without running it.
 - `reason` on every error of the library itself: `invalid-path`, `unknown-member`, `no-item`, `not-writable`, `restricted`, `denied` and others.
 - **A wrong name is answered with the right ones, also the second time.** When the session has the member list, the hint is one line of names (or of the
@@ -45,11 +51,13 @@ New:
   limit of 300 nodes. When something was left out, one more entry with `origin: "note"` names the paths.
 - **A node that is not in the shape of a remote is a node all the same:** items of different kinds in one list, items of a list that was empty or has an async `index()`,
   a node inside plain data. Their members, hints and methods work as in a local model. It needs this version on both sides; no `refresh()` is needed then. New optional
-  fields: `nodes` in the shape and the request, `node` in the answer.
+  fields: `nodes` in the shape and the request, `node` in the answer. The price: a path through an item (`items[1].title`) takes two requests in place of one, and the first runs
+  the getters of the `node` members of the item.
 - **`expose()` always ends.** A model that wraps its nodes anew at each access (`node.parent`, `node.next`) hung the page. A shape has at most 500 nodes in 16 levels, and
   a node with an `identity()` is recognized.
 - `null` skips an optional argument in `validateCallArguments`, for every type.
 - `timeoutMs` and `indexable` are fields of `IAiMember`.
+- `$help` and `$describe` with `args` or `value` say in a `warning` that they ignored them.
 - `$help()` and `$describe()` work, a member may be called `$helper`, and `pages['id']` is answered with the correct spelling. The `overview` of a node that a method returned is not in its
   hint any more, as for every node but the root.
 - `assign(name, value)` on a descriptor: takes every assignment to a `writable` member, may be async, and throws to refuse.
@@ -70,7 +78,8 @@ New:
   closing with the keyboard returns it.
 - The look of a callout does not change with the page: resets, `!important` rules, inherited text styles, right-to-left pages, a CSS `zoom` or `transform`. In a small
   window a long text scrolls and the buttons stay in reach. In a forced-colors mode the card uses the colors of the user.
-- Several copies of the overlay on one page: the newest serves all callers, and `clear()` also removes what an older one has drawn.
+- Several copies of the overlay on one page: the newest serves all callers, and `clear()` also removes what an older one has drawn. The automatic id of a callout has the version of
+  the overlay in it (`h3-1`, it was `h1`), so that two copies do not give the same one.
 - The package can be loaded with `require()` where Node supports that for ES modules, and has no source maps any more: they named files that it does not contain.
 - A path may start with an item of the root: `[0].title`. Hints and `$describe` already printed such paths.
 - After a call, the hint has paths that work without calling again when a node on the way has an `identity()`.
@@ -86,7 +95,7 @@ what needs the new version on both sides is named below.
 
 - **`maxLength` reaches the remote, and cut values say so.** A value from a remote is no longer cut at 20,000 characters without a
   sign: `truncated`, `totalLength`, `shown` and `total` are in the envelope. A list of more than 500 items from a remote has them
-  too, in place of a marker entry at its end.
+  too, in place of a marker entry at its end. An older host, which does not know them, still gets the entry.
 - **A path into remote data is answered by the remote**, not from the shortened copy the host got: `rows[2500]`, `doc.title` next to a long
   `doc.body`, `rows.length`, `find("x").items[900]`. The keys travel in the new optional request field `into`, apart from `path`, so a
   host that classifies requests by `action` and `path` sees the same as before. With an older remote the host asks a second time

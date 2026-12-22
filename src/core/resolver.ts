@@ -97,7 +97,8 @@ export async function resolveCall(
     const walk = new Walk(root, { maxLength: lengthLimit(request.maxLength), guard: approvalGuard(options) });
     const hints = new Hints(walk, seenKinds, request.hints ?? "auto");
     try {
-        return { path, ...await answer(walk, request, hints) };
+        const found = await answer(walk, request, hints);
+        return { path, ...found, ...(found.truncated && walk.called ? { called: true } : {}) };
     } catch (error) {
         return { path, ...await failure(walk, error, hints) };
     }
@@ -111,7 +112,7 @@ async function answer(walk: Walk, request: ICallRequest, hints: Hints): Promise<
         return { ...plan, resolvedUpTo: "", ...(hint ? { hint } : {}) };
     }
     const { assigned, warning } = await carryOut(walk, plan);
-    if (plan.about) return explain(walk, plan.about);
+    if (plan.about) return { ...await explain(walk, plan.about), ...(warning ? { warning } : {}) };
     return assigned ? { result: { ok: true } } : shown(walk, hints, warning);
 }
 
@@ -149,7 +150,6 @@ async function shown(walk: Walk, hints: Hints, argumentWarning?: string): Promis
     const warning = [argumentWarning, resultWarning, hintWarning].filter(Boolean).join("\n");
     return {
         ...shaped,
-        ...(shaped.truncated && walk.called ? { called: true } : {}),
         ...(warning ? { warning } : {}),
         ...(hint ? { hint } : {}),
     };

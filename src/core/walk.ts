@@ -1,6 +1,6 @@
 import { approvalRequest, copyData, isSameRequest, isSensitive, outdated } from "./approval.js";
 import type { CallAction, IApprovalRequest, IGuard } from "./approval.js";
-import { errMessage, PathError } from "./errors.js";
+import { errCode, errMessage, PathError } from "./errors.js";
 import { buildDescription, buildHelp, buildMemberHelp } from "./hint.js";
 import { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
 import { assignMember, callAdvice, IDENTIFIER, isObject, isRemoteName, readItem, readMember } from "./node-access.js";
@@ -24,7 +24,8 @@ import { isMap } from "./value-kind.js";
  * - A node whose `restricted()` returns text stops the walk; only `$help` and `$describe` still answer.
  * - On a node with a descriptor, a name must be in `members` or be a live child.
  * - Brackets take an item. On a node without items they are another spelling of a member name
- *   (`node["my-name"]`), held to the same list, that can only be read.
+ *   (`node["my-name"]`), held to the same list, that can only be read. In a model behind `expose` such a member must
+ *   not have a `caution`: a host may take the name for an item, and then asks nobody.
  * - A value without a descriptor is data: a path reads the entries that a read of the value shows, and
  *   does nothing else with it (`undescribed: "open"` on a node above lifts this).
  * - Naming a method without calling it does nothing. The walk stops there: `method` is set.
@@ -67,6 +68,8 @@ export interface IWalkOptions {
     /** The live children of the root, when the caller has just read them. */
     readonly listed?: readonly IAiChild[];
     readonly guard?: IGuard;
+    /** The walk answers a host, in a model behind `expose`. */
+    readonly exposed?: boolean;
 }
 
 interface RemotePlace {
@@ -96,13 +99,15 @@ export class Walk {
     private open: boolean;
     private readonly listed?: readonly IAiChild[];
     private readonly guard?: IGuard;
+    private readonly exposed: boolean;
 
-    constructor(root: unknown, { maxLength = DEFAULT_MAX_LENGTH, open = false, listed, guard }: IWalkOptions = {}) {
+    constructor(root: unknown, { maxLength = DEFAULT_MAX_LENGTH, open = false, listed, guard, exposed = false }: IWalkOptions = {}) {
         this.values = [root];
         this.maxLength = maxLength;
         this.open = open;
         this.listed = listed;
         this.guard = guard;
+        this.exposed = exposed;
     }
 
     get current(): unknown {
@@ -145,7 +150,7 @@ export class Walk {
                 const rest = this.path.slice(at);
                 return {
                     path: rest.length ? joinChildPath(identity ?? "", formatPath(rest)) : identity ?? "",
-                    positional: rest.some(isPosition),
+                    positional: rest.some(isPosition) || (identity !== undefined && hasNumber(identity)),
                 };
             }
             if (this.path[at - 1].type === "call") return undefined;
@@ -229,6 +234,9 @@ export class Walk {
             const method = readMember(this.current, descriptor, name, ask && { ...ask, call: true });
             if (typeof method !== "function") throw this.noMethod(name);
             return this.arrive(spelled, method, next, { member, method: { name, inBrackets } });
+        }
+        if (inBrackets && isSensitive("read", member) && (this.exposed || (remoteReader(descriptor) && !IDENTIFIER.test(name)))) {
+            throw notInBrackets(name);
         }
         const value = await this.perform({ action: "read", step: spelled, name, member }, last, ask);
         if (value === undefined && !descriptor && !(name in (this.current as object))) throw this.noEntry(keyOf(step));
@@ -329,13 +337,15 @@ export class Walk {
     private describe({ action, step, name, member, args, value }: IEffect): IApprovalRequest {
         const { descriptor } = this;
         const target = name === undefined ? step : memberStep(name);
+        const spelled = formatPath([target]);
         const anchor = this.anchor();
         const origin = descriptor?.origin ?? (remoteReader(descriptor) ? "remote" : undefined);
         return approvalRequest({
             action,
             path: formatPath([...this.path, target]),
-            ...(anchor ? { canonicalPath: joinChildPath(anchor.path, formatPath([target])) } : {}),
-            positional: !anchor || anchor.positional || isPosition(target),
+            target: spelled,
+            ...(anchor ? { canonicalPath: joinChildPath(anchor.path, spelled) } : {}),
+            positional: !anchor || anchor.positional || (name === undefined && isPosition(step)),
             ...(descriptor ? { kind: descriptor.kind } : {}),
             ...(member ? { member } : {}),
             ...(origin ? { origin } : {}),
@@ -404,7 +414,8 @@ export class Walk {
 
     /**
      * What a read shows of each remote node on the path that is reached by the number of an item, as text. This side
-     * holds no object for it: the remote looks the number up when the request arrives.
+     * holds no object for it: the remote looks the number up when the request arrives. An item that cannot be read cannot be
+     * recognized after the answer, so nobody is asked about it.
      */
     private async readRemotePositions(): Promise<string> {
         const shown: string[] = [];
@@ -414,7 +425,14 @@ export class Walk {
             const remote = positional ? remoteReader(getAiVision(this.values[at + 1])) : undefined;
             if (!remote) continue;
             positional = false;
-            shown.push(JSON.stringify((await remote.summarize({ into: [], maxLength: DEFAULT_MAX_LENGTH })).value) ?? "");
+            try {
+                shown.push(JSON.stringify((await remote.summarize({ into: [], maxLength: DEFAULT_MAX_LENGTH })).value) ?? "");
+            } catch (error) {
+                throw Object.assign(new Error(
+                    `It was not done, and nobody was asked to approve it: "${formatPath(this.path.slice(0, at + 1))}" is named by its number, and it `
+                    + `could not be read to recognize it after the answer (${errMessage(error)}). Name it by its key if the list takes one, as in list["id"].`,
+                ), { code: errCode(error) });
+            }
         }
         return shown.join("\n");
     }
@@ -448,10 +466,12 @@ export class Walk {
         const { current, descriptor } = this;
         const name = String(key);
         if (!descriptor) return name;
+        const member = descriptor.members.find(candidate => candidate.name === name);
+        // Every remote node with items has an `index` here. In the remote it may be an array, where this name is the member.
+        if (remoteReader(descriptor) && member?.kind === "property" && isSensitive("read", member)) return name;
         if (descriptor.index || (typeof key === "number" && Array.isArray(current))) return undefined;
-        const isMember = descriptor.members.some(member => member.name === name);
-        if (isObject(current) && isMap(current) && (!isMember || dataEntry(current, key))) return undefined;
-        if (isMember) return name;
+        if (isObject(current) && isMap(current) && (!member || dataEntry(current, key))) return undefined;
+        if (member) return name;
         const { children, complete } = await this.children();
         return !complete || children.some(child => child.segment === `[${JSON.stringify(key)}]`) ? undefined : name;
     }
@@ -508,8 +528,8 @@ export class Walk {
         if (!remote || step.type === "call") return false; // what a method returns is data here
         if (name === undefined) return remote.findsNodes || !!remote.shape.item;
         const member = remote.shape.members.find(candidate => candidate.name === name);
-        if (member?.node || member?.indexable) return true;
-        return remote.findsNodes && member?.kind !== "method" && !isSensitive("read", member);
+        if (isSensitive("read", member)) return false;
+        return !!member?.node || !!member?.indexable || (remote.findsNodes && member?.kind !== "method");
     }
 
     /**
@@ -596,14 +616,27 @@ function notAMethod(name: string): PathError {
     return new PathError(`"${name}" is a property, not a method — drop the "()".`, "not-callable", "members");
 }
 
+function notInBrackets(name: string): PathError {
+    const advice = IDENTIFIER.test(name)
+        ? `Write its name after a dot and not in brackets: ".${name}".`
+        : "Its name cannot be written after a dot, so it cannot be read from here.";
+    return new PathError(`Nothing was read: ${JSON.stringify(name)} is a member with a caution. ${advice}`, "unknown-member", "none");
+}
+
 /** The step to a member: its name after a dot when it can be written there, else in brackets. */
 function memberStep(name: string): Step {
     return IDENTIFIER.test(name) ? { type: "member", name } : { type: "index", key: name };
 }
 
-/** An item named by its place in a list, where another one may be tomorrow. */
+/** An item named by its place in a list, where another one may be tomorrow. A text that reads as a whole number counts too:
+ *  `index: key => items[key]` takes both. */
 function isPosition(step: Step): boolean {
-    return step.type === "index" && typeof step.key === "number";
+    return step.type === "index" && Number.isInteger(Number(step.key));
+}
+
+/** Whether an `identity()` names an item by a number. A text in it is the app's own word that the key stays with the item. */
+function hasNumber(identity: string): boolean {
+    return /\[\s*-?\d/.test(identity);
 }
 
 /** Whether two values of one place are the same node; `undefined` when nothing about them says so. */
@@ -615,7 +648,8 @@ function isSameNode(held: unknown, now: unknown): boolean | undefined {
     const [shape, newShape] = [remoteReader(before)?.shape, remoteReader(after)?.shape];
     if (shape || newShape) return shape === newShape || JSON.stringify(shape) === JSON.stringify(newShape);
     const [identity, newIdentity] = [before?.identity?.(), after?.identity?.()];
-    return identity === undefined && newIdentity === undefined ? undefined : identity === newIdentity;
+    if (identity !== newIdentity) return false;
+    return identity === undefined || hasNumber(identity) ? undefined : true;
 }
 
 function keyOf(step: Step): DataKey {

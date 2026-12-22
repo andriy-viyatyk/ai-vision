@@ -556,7 +556,8 @@ export function runHighlightOverlay(): void {
     function show(options) {
         var opts = options || {};
         var selector = opts.selector;
-        var id = opts.id || "h" + ++seq;
+        // With the version, because an older copy counts its own.
+        var id = opts.id || "h" + VERSION + "-" + ++seq;
 
         if (typeof selector !== "string" || !selector) {
             return { id: id, found: false, count: 0, selector: selector || null,

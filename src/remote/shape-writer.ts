@@ -1,5 +1,6 @@
 import { errMessage, getAiVision, REMOTE_LIMITS } from "../core/index.js";
-import { isCollection, isObject, readItem, readMember } from "../core/node-access.js";
+import { isSensitive } from "../core/approval.js";
+import { isCollection, readItem, readMember } from "../core/node-access.js";
 import type {
     IAiElementDeclaration,
     IAiMember,
@@ -121,12 +122,13 @@ function writeNode(task: Task, add: (next: Task) => void, onWarning: Warn): IAiN
         const at = path ? `${path}.${member.name}` : member.name;
         try {
             const shape: Writable<IAiMemberShape> = memberShape(member);
-            if (member.node === true || member.indexable === true) {
+            // Nobody was asked about reading a member with a caution, and for a host its value is data.
+            if ((member.node === true || member.indexable === true) && !isSensitive("read", member)) {
                 const value = readMember(node, descriptor, member.name);
                 const isNested = member.node === true && nest(value, at, nested => { shape.node = nested; });
                 // The shape of a node has the shape of its items.
                 const list = member.indexable === true && !isNested ? getAiVision(value) : undefined;
-                if (list) nestItem(value, list, at, item => { shape.item = item; });
+                if (list && hasItems(value, list)) nestItem(value, list, at, item => { shape.item = item; });
             }
             members.push(shape);
         } catch (error) {
@@ -135,7 +137,7 @@ function writeNode(task: Task, add: (next: Task) => void, onWarning: Warn): IAiN
     }
 
     const help = resolveHelp(descriptor, onWarning);
-    const indexable = descriptor.index !== undefined || isCollection(node);
+    const indexable = hasItems(node, descriptor);
     const { childrenLimit, groups, elements } = descriptor;
     const shape: Writable<IAiNodeShape> = {
         kind: descriptor.kind,
@@ -152,6 +154,10 @@ function writeNode(task: Task, add: (next: Task) => void, onWarning: Warn): IAiN
     };
     if (indexable) nestItem(node, descriptor, path, item => { shape.item = item; });
     return shape;
+}
+
+function hasItems(node: unknown, descriptor: IAiVisionDescriptor): boolean {
+    return descriptor.index !== undefined || isCollection(node);
 }
 
 function identityOf(descriptor: IAiVisionDescriptor): { readonly identity?: string } {

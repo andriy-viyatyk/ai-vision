@@ -8,7 +8,7 @@ import {
 } from "../core/index.js";
 import { readMember } from "../core/node-access.js";
 import { parseChildren } from "../core/remote-intake.js";
-import { lengthLimit, shapeResult } from "../core/result-shaper.js";
+import { DEFAULT_MAX_LENGTH, lengthLimit, moreItemsMark, shapeResult } from "../core/result-shaper.js";
 import { splitPath, Walk } from "../core/walk.js";
 import { MODEL_LIMITS, NODE_LIMITS, writeShape } from "./shape-writer.js";
 import type {
@@ -122,7 +122,7 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
     async function handleRequest(modelRoot: object, request: IAiRemoteRequest): Promise<IAiRemoteResponse> {
         if (disposed) return { ok: false, error: "The AiVision remote has been disposed." };
         try {
-            const walk = new Walk(modelRoot, { maxLength: lengthLimit(request.maxLength) });
+            const walk = new Walk(modelRoot, { maxLength: lengthLimit(request.maxLength), exposed: true });
             switch (request.action) {
                 case "ai:children": {
                     const descriptor = await nodeAt(walk, request.path);
@@ -130,13 +130,13 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
                 }
                 case "ai:elements":
                 case "ai:highlight":
-                    return await screenAnswer(walk, request);
+                    return markCutList(request, await screenAnswer(walk, request));
                 case "ai:set":
                     return await setAnswer(walk, request);
                 case "ai:invoke":
-                    return await invokeAnswer(walk, request);
+                    return markCutList(request, await invokeAnswer(walk, request));
                 default:
-                    return await readAnswer(walk, request);
+                    return markCutList(request, await readAnswer(walk, request));
             }
         } catch (error) {
             const code = errCode(error);
@@ -238,6 +238,19 @@ async function valueAnswer(walk: Walk, { into }: IAiRemoteRequest, asked = false
     if (!nodes || !descriptor) return { ...answer, ...await walk.read() };
     // What it leaves out is asked for later, and what cannot be described was reported with the model.
     return { ...answer, node: writeShape(walk.current, descriptor, NODE_LIMITS, () => undefined, { passed: walk.passed }) };
+}
+
+/**
+ * A host of 1.x sends no `maxLength` and does not know `truncated`: it sees by an entry at the end that a list was cut. The
+ * list still fits with it, because that host would cut it off again.
+ */
+function markCutList({ maxLength }: IAiRemoteRequest, answer: SuccessResponse): SuccessResponse {
+    const { result, shown = 0, total = 0 } = answer;
+    if (maxLength !== undefined || !Array.isArray(result) || shown >= total) return answer;
+    for (let count = shown; ; count--) {
+        const marked = [...result.slice(0, count) as unknown[], moreItemsMark(total - count)];
+        if (count === 0 || JSON.stringify(marked, null, 2).length <= DEFAULT_MAX_LENGTH) return { ...answer, result: marked, shown: count };
+    }
 }
 
 /** All children, up to the limit that a host accepts. They are a list of paths, not a value to

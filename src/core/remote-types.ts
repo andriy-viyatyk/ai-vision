@@ -62,6 +62,7 @@ export interface IAiRemoteRequest {
     readonly nodes?: boolean;
     readonly args?: readonly unknown[];
     readonly value?: unknown;
+    /** Without it, as from a host of 1.x, a cut list in the answer has a mark at its end. */
     readonly maxLength?: number;
     readonly timeoutMs?: number;
     readonly view?: string;

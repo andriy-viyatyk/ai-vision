@@ -157,7 +157,9 @@ export function createRemoteProxy(
         if (member.node) {
             return { value: buildNode(member.node, memberPath, member.indexable, member.timeoutMs) };
         }
-        if (member.indexable) {
+        // Each request for something below it would read the member again, and that is not free.
+        const once = isSensitive("read", member);
+        if (member.indexable && !once) {
             const collection: IAiNodeShape = {
                 kind: "RemoteCollection",
                 summary: member.summary,
@@ -170,8 +172,6 @@ export function createRemoteProxy(
         if (member.kind === "method") {
             return { value: (...args: unknown[]) => read({ action: "ai:invoke", path: memberPath, args, ...timeoutMs }, ask) };
         }
-        // Each request for a node below it would read the member again, and that is not free.
-        const once = isSensitive("read", member);
         return { value: read({ action: "ai:get", path: memberPath, ...timeoutMs }, ask && once ? { ...ask, asValue: true } : ask) };
     }
 

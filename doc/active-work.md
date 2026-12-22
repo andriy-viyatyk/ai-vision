@@ -14,6 +14,7 @@ Tasks for the ai-vision library. Each task is a folder `tasks/AV-NNN-short-name/
 - [ ] [AV-008: Text for weak models](tasks/AV-008-text-for-weak-models/README.md)
 - [ ] [AV-010: Limits of `expose`](tasks/AV-010-expose-limits/README.md)
 - [ ] [AV-009: The highlight overlay](tasks/AV-009-overlay/README.md)
+- [ ] [AV-011: Fixes from the final review of 2.0.0](tasks/AV-011-final-review/README.md)
 
 ## Planned
 

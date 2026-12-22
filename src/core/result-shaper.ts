@@ -136,7 +136,7 @@ const MORE_FIELDS_KEY = "…";
 const MORE_FIELDS = /^\d+ more fields$/;
 
 /** The last entry of a list inside a result that shows only its first items. */
-function moreItemsMark(count: number): object {
+export function moreItemsMark(count: number): object {
     return { kind: "truncated", note: `${count} more items` };
 }
 
@@ -153,7 +153,7 @@ function countMoreItems(last: unknown): number {
 }
 
 /** A shaped list without the mark at its end; the mark's count becomes flags. A remote before 1.7 also
- *  marks a list that is the whole answer. */
+ *  marks a list that is the whole answer, and a newer one does for a host before 1.7. */
 export function liftMoreItems(value: unknown): { value: unknown; flags: ICutFlags } {
     const more = Array.isArray(value) ? countMoreItems(value.at(-1)) : 0;
     if (!more) return { value, flags: {} };

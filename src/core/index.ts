@@ -1,12 +1,31 @@
-export * from "./types.js";
+export { DEFAULT_CHILDREN_LIMIT, getAiVision, registerAiVision, registerAiVisionFor } from "./types.js";
+export type {
+    IAiChild,
+    IAiElement,
+    IAiElementDeclaration,
+    IAiElementReveal,
+    IAiMember,
+    IAiMemberGroup,
+    IAiVisible,
+    IAiVisionDescriptor,
+} from "./types.js";
 export * from "./resolver.js";
 export * from "./path-parser.js";
-export * from "./hint.js";
+export { childrenCapOf, formatChildren } from "./hint.js";
+export type { IAiDescription, IAiDescriptionChild, IChildrenCap, IHint } from "./hint.js";
 export * from "./help-search.js";
-export { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
 export { DEFAULT_MAX_LENGTH, shapeResult } from "./result-shaper.js";
 export type { IShapedResult } from "./result-shaper.js";
-export * from "./argument-validation.js";
+export {
+    ArgumentValidationError,
+    arrayOfChoicesRule,
+    choiceRule,
+    numberRule,
+    stringRule,
+    validateCallArguments,
+    valueRule,
+} from "./argument-validation.js";
+export type { ArgumentRule, ArgumentType, ArgumentValidationOptions } from "./argument-validation.js";
 export * from "./events.js";
 export { errCode, errMessage } from "./errors.js";
 export type { CallErrorReason } from "./errors.js";

@@ -21,15 +21,16 @@ export interface IApprovalRequest {
     readonly action: CallAction;
     /**
      * The action on one line, for a dialog: `Call pages[0].close({"force":true}) — CAUTION: unsaved text is lost.
-     * Closes the page.` At most `APPROVAL_TEXT_LIMIT` characters; long arguments are shortened, with a mark.
-     * What a remote says about its own member is in quotes, with the name of who said it.
+     * Closes the page.` The action, the name of the member, its author and its caution are always there in full. The rest is
+     * shortened, with a mark, to `APPROVAL_TEXT_LIMIT` characters in all. Characters that nobody would see are shown by their
+     * number (`\u200b`). What a remote says about its own member is in quotes, with the name of who said it.
      */
     readonly text: string;
     /**
      * What to remember for "always allow this": the same for the same action on the same member of the same node,
      * whatever the arguments. It changes with the member's `caution` and with `origin`. **Absent when the place
-     * cannot be recognized again**: below the result of a method, or behind a position such as `rows[0]`, which
-     * is another row tomorrow. Then ask each time.
+     * cannot be recognized again**: below the result of a method, or behind a position such as `rows[0]` or
+     * `rows["0"]`, which is another row tomorrow. Then ask each time.
      */
     readonly key?: string;
     /** The member or item as the path names it, without its arguments: `pages[0].close`. */
@@ -141,28 +142,31 @@ export function outdated({ action, path }: IApprovalRequest, what: string, advic
 
 // ── The request ─────────────────────────────────────────────────────────────────────────────────
 
-/** Most characters of `IApprovalRequest.text`. */
+/** Most characters of `IApprovalRequest.text`. It is longer only when a name, an author and a caution need more by themselves. */
 export const APPROVAL_TEXT_LIMIT = 600;
 const PATH_LIMIT = 140;
+const NAME_LIMIT = 100;
 const DATA_LIMIT = 160;
-const CAUTION_LIMIT = 160;
 const SUMMARY_LIMIT = 90;
-const ORIGIN_LIMIT = 40;
+/** The words around the parts: `Call `, `(`, `)`, ` — `, `, which says: ""`. */
+const WORDS_LENGTH = 40;
 
 /** Everything of a request that its texts are not made from. */
 export type RequestFacts = Omit<IApprovalRequest, "text" | "key"> & {
+    /** The end of `path`: the step to the member or item, as a path writes it. */
+    readonly target: string;
     /** The canonical path has a position in it. */
     readonly positional: boolean;
 };
 
-export function approvalRequest({ positional, ...facts }: RequestFacts): IApprovalRequest {
+export function approvalRequest({ positional, target, ...facts }: RequestFacts): IApprovalRequest {
     const { action, canonicalPath, member, origin, args, value } = facts;
     const key = canonicalPath === undefined || positional
         ? undefined
         : JSON.stringify([action, canonicalPath, member?.caution ?? null, origin ?? null]);
     return Object.freeze({
         ...facts,
-        text: actionText(facts),
+        text: actionText({ ...facts, target }),
         ...(key ? { key } : {}),
         ...(args ? { args: copyData(args, true) as readonly unknown[] } : {}),
         ...(action === "write" ? { value: copyData(value, true) } : {}),
@@ -178,46 +182,75 @@ export function isSameRequest(before: IApprovalRequest, now: IApprovalRequest): 
     return facts(before) === facts(now);
 }
 
-function actionText({ action, path, member, origin, args, value }: Omit<RequestFacts, "positional">): string {
-    const place = clipMiddle(path, PATH_LIMIT);
-    const what = action === "call" ? `Call ${place}(${argumentsText(args ?? [])})`
-        : action === "write" ? `Set ${place} to ${dataText(value)}`
-            : `Read ${place}`;
-    const said = [
-        member?.caution ? sentence(`CAUTION: ${clip(oneLine(member.caution), CAUTION_LIMIT)}`) : "",
-        member?.summary ? sentence(clip(oneLine(member.summary), SUMMARY_LIMIT)) : "",
-    ].filter(Boolean).join(" ");
-    if (!origin) return visible(said ? `${what} — ${said}` : what);
+/**
+ * What the agent and a remote write (the way to the node, the arguments, the value, the summary) is shortened to the room that
+ * is left. The action, the name of the member, the author and the caution are never cut: they say what the user decides about.
+ */
+function actionText({ action, path, target, member, origin, args = [], value }: Omit<RequestFacts, "positional">): string {
     // In quotes, so that nothing a remote writes reads as a sentence of the host.
-    const author = clip(oneLine(origin), ORIGIN_LIMIT);
-    return visible(`${what} — it belongs to the ${author}${said ? `, which says: ${JSON.stringify(said)}` : ""}`);
+    const said = (text: string): string => visible(origin ? JSON.stringify(text).slice(1, -1) : text);
+    // A name that no node declares comes from the agent.
+    const name = visible(member ? target : clipMiddle(target, NAME_LIMIT));
+    const caution = member?.caution ? said(sentence(`CAUTION: ${oneLine(member.caution)}`)) : "";
+    const author = origin ? `it belongs to the ${visible(oneLine(origin))}` : "";
+
+    let left = APPROVAL_TEXT_LIMIT - WORDS_LENGTH - name.length - caution.length - author.length;
+    const shorten = (most: number, length: number, write: (length: number) => string): string => {
+        const text = within(Math.min(most, left), length, write);
+        left -= text.length;
+        return text;
+    };
+    const way = shorten(PATH_LIMIT, PATH_LIMIT, length => visible(clipMiddle(path.slice(0, path.length - target.length), length)));
+    const data = action === "read" ? "" : shorten(DATA_LIMIT * 2, DATA_LIMIT, length => dataText(action === "call" ? args : [value], length));
+    const summary = member?.summary ? shorten(SUMMARY_LIMIT, SUMMARY_LIMIT, length => said(sentence(clip(oneLine(member.summary), length)))) : "";
+
+    const place = way + name;
+    const what = action === "call" ? `Call ${place}(${data})` : action === "write" ? `Set ${place} to ${data}` : `Read ${place}`;
+    const texts = [caution, summary].filter(Boolean).join(" ");
+    if (!origin) return texts ? `${what} — ${texts}` : what;
+    return `${what} — ${author}${texts ? `, which says: "${texts}"` : ""}`;
 }
 
-/** Every argument is in it, a long one shortened. */
-function argumentsText(args: readonly unknown[]): string {
-    const { result, total = 0, shown = total } = shapeResult(args, DATA_LIMIT);
-    const list = (result as readonly unknown[]).map(item => JSON.stringify(item)).join(", ");
-    return clip(shown < total ? `${list}, … ${total - shown} more` : list, DATA_LIMIT * 2);
+/**
+ * What `write` makes of at most `length` characters. It may become longer than those, because a character that is made visible
+ * takes several: then with fewer of them, until it fits into `room`.
+ */
+function within(room: number, length: number, write: (length: number) => string): string {
+    for (let most = Math.max(1, Math.min(room, length)); most > 0; most = Math.floor(most * 0.7)) {
+        const text = write(most);
+        if (text.length <= Math.max(0, room)) return text;
+    }
+    return "…";
 }
 
-function dataText(value: unknown): string {
-    const { result, total = 0, shown = total } = shapeResult(value, DATA_LIMIT);
-    const text = clip(JSON.stringify(result), DATA_LIMIT * 2);
-    return shown < total ? `${text} (${total - shown} more)` : text;
+/** The values as JSON in a row. A long one is shortened, and those that do not fit are counted. */
+function dataText(values: readonly unknown[], length: number): string {
+    const { result, total = 0, shown = total } = shapeResult(values, length);
+    const list = (result as readonly unknown[]).map(item => JSON.stringify(item));
+    if (shown < total) list.push(`… ${total - shown} more`);
+    return visible(list.join(", "));
 }
 
-/** The member at the end of a path says the most, so a long path loses its middle. */
+/** The end says the most, so a long text loses its middle. */
 function clipMiddle(text: string, limit: number): string {
     if (text.length <= limit) return text;
     const end = Math.floor(limit * 0.6);
-    return `${text.slice(0, limit - end - 1)}…${text.slice(-end)}`;
+    return `${text.slice(0, limit - end - 1)}…${text.slice(text.length - end)}`;
 }
 
-/** Characters that change what a reader sees around them: controls and marks of the writing direction. */
-const DECEPTIVE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+/**
+ * Characters that a reader does not see, or that change what is seen around them: controls, marks of the writing direction,
+ * fillers and tags. An emoji followed by the mark for its colored form is matched whole, because that mark is harmless.
+ */
+const DECEPTIVE = /(\p{Extended_Pictographic}\ufe0f)|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu;
 
+/** Shows them by their number: `\u200b`, `\u{e0041}`. */
 function visible(text: string): string {
-    return clip(text.replace(DECEPTIVE, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`), APPROVAL_TEXT_LIMIT);
+    return text.replace(DECEPTIVE, (character, emoji?: string) => {
+        if (emoji) return emoji;
+        const code = character.codePointAt(0)!.toString(16);
+        return code.length > 4 ? `\\u{${code}}` : `\\u${code.padStart(4, "0")}`;
+    });
 }
 
 /**

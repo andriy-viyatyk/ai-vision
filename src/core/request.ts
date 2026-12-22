@@ -39,6 +39,7 @@ export function planRequest(request: ICallRequest): IPlan | IRefusal {
 function contradictionIn(segments: readonly PathSegment[], request: ICallRequest): string | undefined {
     const { args } = request;
     const target = segments.at(-1);
+    if (args !== undefined && args !== null && !Array.isArray(args)) return "\"args\" must be an array of the arguments, such as [\"a\", 2]. Nothing was called.";
     if (hasValue(request)) {
         if (args) return "\"args\" and \"value\" are mutually exclusive: call a method, or assign a property, not both.";
         if (!target || target.type === "call" || target.type === "index") return "\"value\" needs a path ending in a writable property name.";
@@ -68,7 +69,8 @@ export async function carryOut(walk: Walk, { steps, about, request }: IPlan): Pr
     const last = steps.at(-1);
     if (about) {
         await walk.follow(steps);
-        return {};
+        const ignored = hasValue(request) ? "value" : request.args ? "args" : undefined;
+        return ignored ? { warning: `"${ignored}" was ignored: "$${about}" only explains "${walk.address || "(root)"}" and does nothing with it.` } : {};
     }
     if (hasValue(request) && last?.type === "member") {
         await walk.follow(steps.slice(0, -1), true);
