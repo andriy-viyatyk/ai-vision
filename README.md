@@ -80,14 +80,14 @@ Details: call with path "$help".
 The host keeps one `seenKinds` set per agent session (see [Hints and the session set](#hints-and-the-session-set)), so create one tool per session. This small adapter accepts already-decoded tool input; an MCP schema can describe `path` as a string, `args` as a JSON array, and `value` as any JSON value.
 
 ```js
-import { resolveCall } from "ai-vision";
+import { formatCallResult, resolveCall } from "ai-vision";
 
 /** One `call` tool for one agent session. */
 export function createCallTool(root) {
     const seenKinds = new Set();
 
     return async function callTool(input) {
-        const { hint, ...answer } = await resolveCall(root, {
+        const answer = await resolveCall(root, {
             path: typeof input.path === "string" ? input.path : "",
             ...(Array.isArray(input.args) ? { args: input.args } : {}),
             ...(Object.hasOwn(input, "value") ? { value: input.value } : {}),
@@ -95,24 +95,15 @@ export function createCallTool(root) {
             ...(typeof input.maxLength === "number" ? { maxLength: input.maxLength } : {}),
         }, seenKinds);
 
-        const content = [];
-        if (answer.result?.type === "image" && typeof answer.result.data === "string") {
-            const { type, data, mimeType, ...details } = answer.result;
-            content.push({ type, data, mimeType });
-            answer.result = details;
-        }
-        // The whole envelope, not only `result`: a cut value (`truncated`, `shown`, `total`), a
-        // `warning` or an error `code` that the agent does not see looks like a complete answer.
-        content.push({ type: "text", text: JSON.stringify(answer) });
-        if (hint) content.push({ type: "text", text: hint.text });
-        return { content, isError: answer.error !== undefined };
+        const { content, isError } = formatCallResult(answer);
+        return { content, isError };
     };
 }
 
 const callTool = createCallTool(model);
 ```
 
-`callTool({ path: "greet", args: ["Ada"] })` answers `{"path":"greet","result":"hello, Ada!"}`. A method that returns nothing answers `"result":null`.
+`callTool({ path: "greet", args: ["Ada"] })` answers one text block, `hello, Ada!`. A method that returns nothing answers `null`. `formatCallResult` writes the whole envelope and not only `result`: a cut value, a `warning` or an error `code` that the agent does not see looks like a complete answer. See [The answer as text](#the-answer-as-text).
 
 A generalized description for that tool is:
 
@@ -179,7 +170,7 @@ The engine stays on the host and only the shape crosses the boundary. Hint paths
 
 | Import | Contents |
 |---|---|
-| `ai-vision` | Core descriptors, resolver, hints, search, shaping, validation, remote proxy, and timeout precedence. |
+| `ai-vision` | Core descriptors, resolver, hints, search, shaping, the answer as text, validation, remote proxy, and timeout precedence. |
 | `ai-vision/dom` | `createElements`, `highlightElement`, `installHighlightOverlay`, and `highlightOverlaySource`. |
 | `ai-vision/remote` | `expose`, `IAiVisionRemote`, and remote wire types. |
 | `ai-vision/ui-highlight.js` | The raw dependency-free ASCII-only overlay script. |
@@ -194,7 +185,7 @@ Every exposed node carries `aiVision: IAiVisionDescriptor`:
 | `summary` | One sentence shown wherever the node is listed. |
 | `members` | Static allow-list of properties and methods; reflection is not used. |
 | `groups` | Optional titles `{ key, title }` for the shared member groups named by `IAiMember.group`. |
-| `childrenLimit` | Optional cap on live children listed in hints and `$help` (default `20`, `DEFAULT_CHILDREN_LIMIT`; `Infinity` lists all). `$describe` is never capped. |
+| `childrenLimit` | Optional cap on live children listed in hints and `$help` (default `20`, `DEFAULT_CHILDREN_LIMIT`; `Infinity` lists all). `$describe` does not use it. |
 | `childrenMore` | Optional text for the `… +N more` line, replacing the default advice, e.g. naming a list or search method. |
 | `overview` | Compact first-step map shown on the root hint and `$help`. |
 | `help` | Long-form text, or a synchronous function returning it, for `<path>.$help`. |
@@ -283,10 +274,10 @@ it is given. A host that rebuilds the set across a process boundary records `hin
 entry of `hint.groups`** (the seen-set keys of the groups that hint printed in full).
 
 **Children cap.** Hints and `$help` list at most `childrenLimit` live children (default 20) and end
-with a count line; `$describe` always lists every child:
+with a count line. For a node with `index()` it also names the next child:
 
 ```text
-  … +56 more — full list: call "boards.$describe" (its "children" field).
+  … +56 more — read one by its key, as in boards[20]; full list: call "boards.$describe" (its "children" field), with a larger maxLength if that is cut.
 ```
 
 With `childrenMore: "find one with boards.search(text)."` the line reads `  … +56 more — find one with
@@ -323,13 +314,17 @@ the same walk, returned as data for a program — a tree view, a generated clien
 
 ```js
 await resolveCall(root, { path: "pages[0].editor.$describe" });
-// → { path, kind, summary, members[], children[], childrenTotal?, origin?, groups?, overview?, help?, identity?, restricted? }
+// → { path, kind, summary, members[], membersTotal?, children[], childrenTotal?, origin?, groups?, overview?, help?, identity?, restricted? }
 ```
+
+**A program that needs all of it passes `maxLength: Infinity`** (`Number.MAX_SAFE_INTEGER` where the request travels as JSON).
+Agents can reach `$describe` too, so it keeps to `maxLength` like every other answer. A cut one says `truncated`; its `members` and
+`children` hold the first entries, and `membersTotal` and `childrenTotal` say how many there are.
 
 Each child carries the absolute `path` it resolves at alongside its raw `segment`, so a consumer
 building a tree does not re-implement `joinChildPath`. Members carry their `help` and `group`, and
-`children` is never capped by `childrenLimit`. Only a remote model with more than 2,000 children in one node
-sends a part of them; `childrenTotal` then says how many there are. Like `$help`, `$describe` must be the last
+`children` is never capped by `childrenLimit`. A remote model sends at most 2,000 children of one node, also with
+`maxLength: Infinity`; `childrenTotal` then says how many there are. Like `$help`, `$describe` must be the last
 segment, is answered by remote hosts as well as local roots, and answers *ahead* of the
 `restricted()` gate — a restricted node describes itself, carries its `restricted` text, and
 still resolves nothing beneath it.
@@ -452,9 +447,62 @@ exported next to `errMessage(error)`. Codes survive a remote hop too (see
 
 `schemaVersion` is integer major `1`. Changes are additive within a major and unknown fields are ignored. A breaking contract change bumps the schema major; the host keeps an adapter for the previous major for a stated compatibility window. npm package semver is separate, and `AI_VISION_VERSION` reports the library version. Two applications may run different package builds while consuming a compatible shape.
 
-The library reports declared `timeoutMs` values and starts no timers. The host enforces the timeout using `resolveTimeoutMs(perCall, declared, runtime, fallback)`: per-call option, remote declaration, runtime knob, then built-in fallback. The roadmap's built-in policy is 30 seconds; an applied timeout should name its level and path while leaving the remote running.
+The library reports declared `timeoutMs` values and starts no timers. The host enforces the timeout. `resolveTimeout(perCall, declared, runtime, fallback)` returns `{ ms, level }`: the first of the per-call option, the remote's declaration, the host's setting and the fallback that is a positive number, and which one it was (`call`, `declared`, `runtime` or `fallback`). 30 seconds is a good fallback. The timeout error should name the path and the level, so the agent knows what to change; leave the remote running. A value too long for a JavaScript timer, such as `Infinity`, becomes the longest one (about 24 days). `resolveTimeoutMs` returns only the number.
 
-Results go through `shapeResult(value, maxLength)`. `maxLength` defaults to 20,000; long strings carry `truncated` and `totalLength`, while arrays and objects carry `truncated`, `shown`, and `total`. A top-level image record — `{ type: "image", data: string, mimeType: string }`, such as a screenshot — keeps its `data` whole regardless of `maxLength`, because clients send it as an image rather than as text; its other fields are shaped as usual, and an image nested inside an array or object stays bounded. Described instances use `summarize()`, arrays are bounded and cycle-safe, and raw class internals are not dumped. `restricted()` gates a whole subtree: the node may still be listed and explained with `$help`, but nothing beneath it resolves.
+`restricted()` gates a whole subtree: the node may still be listed and explained with `$help`, but nothing beneath it resolves.
+
+### Results and their size
+
+A result is at most `maxLength` characters long, by default 20,000. A text counts as it is, anything else as JSON with an indent of 2. This
+includes `$help`, `$describe` and the description of a method. Anything that is not a positive number gives the default; `Infinity` gives the
+whole value. `shapeResult(value, maxLength?)` is the same for a value that you have.
+
+**What is shown.** Plain objects, arrays, maps and sets with their entries (a map whose keys are not names becomes a list of
+`{ key, value }`), a described node as its `summarize()`, dates as ISO text, errors as `{ kind: "error", message }`. A bigint, `NaN` and `Infinity` are
+text, because JSON has none of them. An instance without a descriptor is `{ kind, note }`; its fields are not shown. A reference
+back to something around it is `{ kind: "circular" }`. A getter or `summarize()` that throws gives an error entry in its place, and the rest is
+shown.
+
+**What happens when it does not fit.** The entries share the length. Short ones stay whole, and long ones are cut to what is left, so an
+object with one long text still has all its fields. A list shows its first items, whole where possible. `truncated` is set
+whenever anything is missing, at any depth:
+
+| Result | Says what is missing |
+|---|---|
+| A text | `totalLength`: its full length |
+| A list or object | `shown` of `total` entries are in the result. When the two are equal, only something inside the entries was cut |
+| Inside a list or object | A mark in that place: a text ends in `… [30000 chars total]`, a list in `{ kind: "truncated", note: "673 more items" }`, an object in `"…": "12 more fields"` |
+
+A cut list or object at the top has no mark, only the flags, so its entries are all real. `called` next to `truncated` says that a
+method on the path ran, and runs again when the call is repeated.
+
+Two more limits apply. A list shows at most 500 items, or one for every 40 characters of `maxLength` when that is more. Data nested
+deeper than 12 levels ends in `{ kind, note: "depth limit; …" }`.
+
+A top-level image record — `{ type: "image", data: string, mimeType: string }`, such as a screenshot — keeps its `data` whole regardless of `maxLength`,
+because clients send it as an image rather than as text. Its other fields are shaped as usual, and an image nested inside an array or object stays
+bounded.
+
+### The answer as text
+
+`formatCallResult(answer, options?)` turns the envelope of `resolveCall` into the content of a tool result:
+`{ content, roles, isError }`. `content` is a list of `{ type: "text", text }` and `{ type: "image", data, mimeType }` blocks, as MCP
+defines them. `roles` has the role of each block, in the same order, for a host that adds, moves or drops blocks:
+
+| Role | Block |
+|---|---|
+| `pending` | The action has started and waits for an answer |
+| `attention` | What needs the agent's attention |
+| `events` | The events text, between `--- events ---` and `--- end events ---` |
+| `error` | `Error [code]: message (resolved up to "path")` |
+| `body` | The value: a text as it is, anything else as JSON. For an image, its other fields |
+| `image` | The image |
+| `truncated` | What is missing from the body and the call that gets it, e.g. `[Cut: 157 of 3000 items are shown. For more, read one item, as in rows[157], or call again with a larger maxLength.]` |
+| `warning` | `Warning: …` |
+| `hint` | The hint, after a line `--- hint (Kind) ---` |
+
+Fields that your host fills in itself (`pending`, `attention`, `events`) are included when they are in the envelope. `options.indent` is the
+number of spaces per level of JSON, by default 2; `0` is compact.
 
 ## Examples
 

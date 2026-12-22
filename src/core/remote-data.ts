@@ -1,4 +1,5 @@
 import type { IAiChild, IAiVisionDescriptor } from "./types.js";
+import { isMap, isPlainObject, isSet } from "./value-kind.js";
 
 /**
  * The hand-over between the remote proxy and the walk: values that a remote sent, and what the walk
@@ -36,26 +37,27 @@ export function asRemoteData(value: unknown): unknown {
             for (const item of source) items.push(copy(item, depth + 1));
             return items;
         }
-        if (source instanceof Map) {
+        if (isPlainObject(source)) {
+            const record: Record<string, unknown> = {};
+            remember(source, record);
+            for (const [key, item] of Object.entries(source)) {
+                Object.defineProperty(record, key, { value: copy(item, depth + 1), enumerable: true, configurable: true, writable: true });
+            }
+            return record;
+        }
+        if (isMap(source)) {
             const entries = new Map<unknown, unknown>();
             remember(source, entries);
-            for (const [key, item] of source) entries.set(key, copy(item, depth + 1));
+            for (const [key, item] of source) entries.set(copy(key, depth + 1), copy(item, depth + 1));
             return entries;
         }
-        if (source instanceof Set) {
+        if (isSet(source)) {
             const items = new Set<unknown>();
             remember(source, items);
             for (const item of source) items.add(copy(item, depth + 1));
             return items;
         }
-        const prototype = Object.getPrototypeOf(source) as object | null;
-        if (prototype !== null && prototype !== Object.prototype) return source;
-        const record: Record<string, unknown> = {};
-        remember(source, record);
-        for (const [key, item] of Object.entries(source)) {
-            Object.defineProperty(record, key, { value: copy(item, depth + 1), enumerable: true, configurable: true, writable: true });
-        }
-        return record;
+        return source;
     };
     const remember = (source: object, target: object): void => {
         copies.set(source, target);
@@ -97,7 +99,9 @@ export class RemoteAnswer {
 
 /** What arrived of a cut answer: `the remote sent 157 of 3000 entries`. */
 export function describeCut(flags: ICutFlags): string {
-    if (flags.shown !== undefined && flags.total !== undefined) return `${flags.shown} of ${flags.total} entries`;
+    if (flags.shown !== undefined && flags.total !== undefined && flags.shown < flags.total) {
+        return `${flags.shown} of ${flags.total} entries`;
+    }
     return flags.totalLength !== undefined ? `a part (${flags.totalLength} characters in total)` : "a part";
 }
 

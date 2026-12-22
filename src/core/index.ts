@@ -13,7 +13,10 @@ export * from "./remote-types.js";
 export { createRemoteProxy, STALE_REMOTE_SHAPE_MESSAGE } from "./remote-proxy.js";
 export type { IRemoteProxyOptions } from "./remote-proxy.js";
 export { parseHostSignal, parseRemoteResponse, parseRemoteShape, REMOTE_LIMITS } from "./remote-intake.js";
-export { resolveTimeoutMs } from "./timeout.js";
+export { formatCallResult } from "./format-result.js";
+export type { CallBlockRole, ICallContent, IFormatOptions, IFormattedCall } from "./format-result.js";
+export { resolveTimeout, resolveTimeoutMs } from "./timeout.js";
+export type { IResolvedTimeout, TimeoutLevel } from "./timeout.js";
 
 export const AI_VISION_SCHEMA_VERSION = 1;
 export { AI_VISION_VERSION } from "./version.generated.js";

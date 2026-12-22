@@ -3,6 +3,7 @@ import type { IRemoteAsk } from "./remote-data.js";
 import { getAiVision } from "./types.js";
 import type { IAiChild, IAiVisionDescriptor } from "./types.js";
 import type { PathSegment } from "./path-parser.js";
+import { isObjectPrototype, isPromiseLike } from "./value-kind.js";
 
 /**
  * How one path segment reaches a value of the app: which names a path may use, and what a name in
@@ -62,12 +63,11 @@ function holderOf(target: object, name: string): object | undefined {
 
 /**
  * `Object.prototype` or `Function.prototype`, of any realm: a value from a frame has its own pair.
- * `Object.prototype` is told from a dictionary without a prototype by a member only it has;
- * `Function.prototype` is the one function directly below it.
+ * `Function.prototype` is the one function directly below `Object.prototype`.
  */
 function isLanguagePrototype(object: object): boolean {
     const parent = Object.getPrototypeOf(object) as object | null;
-    if (parent === null) return Object.hasOwn(object, "__defineGetter__");
+    if (parent === null) return isObjectPrototype(object);
     return typeof object === "function" && Object.getPrototypeOf(parent) === null;
 }
 
@@ -125,10 +125,6 @@ function indexedItem(item: unknown, key: string | number): unknown {
         return found;
     };
     return isPromiseLike(item) ? item.then(check) : check(item);
-}
-
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-    return typeof (value as { then?: unknown } | null | undefined)?.then === "function";
 }
 
 // ── What a segment names ────────────────────────────────────────────────────────────────────────

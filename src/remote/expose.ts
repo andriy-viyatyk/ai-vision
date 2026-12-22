@@ -11,7 +11,8 @@ import {
 } from "../core/index.js";
 import { assertAppName, isLiveChildMember, memberInBrackets, memberSegment, readItem, readMember } from "../core/node-access.js";
 import { parseChildren } from "../core/remote-intake.js";
-import { followShown, shapeResult, shownValue } from "../core/result-shaper.js";
+import { shapeResult } from "../core/result-shaper.js";
+import { emptyLike, followShown, shownValue } from "../core/shown-content.js";
 import type {
     IAiHostSignal,
     IAiElementDeclaration,
@@ -419,8 +420,8 @@ function assertNotRestricted(node: unknown): void {
     if (restricted) throw new Error(restricted);
 }
 
-function shapedSuccess(value: unknown, maxLength: unknown): SuccessResponse {
-    return { ok: true, ...shapeResult(value, typeof maxLength === "number" && maxLength > 0 ? maxLength : undefined) };
+function shapedSuccess(value: unknown, maxLength: number | undefined): SuccessResponse {
+    return { ok: true, ...shapeResult(value, maxLength) };
 }
 
 /**
@@ -434,11 +435,6 @@ async function answerInto(value: unknown, request: IAiRemoteRequest): Promise<Su
     const { value: reached, followed } = await followShown(value, into as readonly (string | number)[]);
     if (followed < into.length) return { ok: true, result: emptyLike(reached), into: followed };
     return { ...shapedSuccess(await shownValue(reached), request.maxLength), into: followed };
-}
-
-function emptyLike(value: unknown): unknown {
-    if (Array.isArray(value) || value instanceof Set) return [];
-    return typeof value === "object" && value !== null ? {} : null;
 }
 
 /** All children, up to the limit that a host accepts. They are a list of paths, not a value to

@@ -13,7 +13,7 @@ inside Persephone use the `remote` and `dom` entry points to publish their own m
 
 | Path | What |
 |---|---|
-| `src/core/` | Package root export (`ai-vision`): path parser, resolver (`resolveCall`), result shaping (`maxLength`, image records), hints, `helpSearch`, argument validation, events, remote proxy, remote intake (what a host accepts from a remote) and types. `version.generated.ts` is **generated** from `package.json` |
+| `src/core/` | Package root export (`ai-vision`): path parser, resolver (`resolveCall`), result shaping (`maxLength`, image records), the answer as text (`formatCallResult`), hints, `helpSearch`, argument validation, events, remote proxy, remote intake (what a host accepts from a remote) and types. `version.generated.ts` is **generated** from `package.json` |
 | `src/dom/` | `ai-vision/dom`: UI elements and highlight. `highlight-source.generated.ts` is **generated** by `scripts/generate-highlight-source.mjs` from `ui-highlight.js` — edit the source, not the generated file |
 | `src/remote/` | `ai-vision/remote`: `expose()` — publish a model from another context (board iframe, web page) |
 | `scripts/` | Build helpers: version and highlight-source generation, asset copy, clean |

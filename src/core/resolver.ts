@@ -4,7 +4,7 @@ import { assertAppName, callAdvice, isLiveChildMember, isRemoteName, memberInBra
 import { formatPath, parsePath, PathSegment, PathSyntaxError } from "./path-parser.js";
 import { describeCut, RemoteAnswer, remoteReader } from "./remote-data.js";
 import type { DataKey, IRemoteAsk } from "./remote-data.js";
-import { DEFAULT_MAX_LENGTH, isCutInside, shapeRemoteAnswer, shapeResult } from "./result-shaper.js";
+import { isCutInside, lengthLimit, shapeDescription, shapeRemoteAnswer, shapeResult } from "./result-shaper.js";
 import type { IShapedResult } from "./result-shaper.js";
 import { oneLine } from "./text.js";
 import { getAiVision, IAiMember, IAiVisionDescriptor } from "./types.js";
@@ -43,6 +43,8 @@ export interface ICallRequest {
     /** Assign to the last segment (a writable property). */
     value?: unknown;
     hints?: HintMode;
+    /** Characters of the result, also of `$help` and `$describe`. Default 20,000, as for anything that
+     *  is not a positive number. `Infinity` gives a program the whole value. */
     maxLength?: number;
 }
 
@@ -55,10 +57,13 @@ export interface ICallResult {
     attention?: { text: string };
     /** What changed since this caller last looked; a sibling of `attention`, not a replacement. */
     events?: IAiEventsBlock;
+    /** Something is missing in `result`; see `IShapedResult` for the next three. */
     truncated?: boolean;
     totalLength?: number;
     shown?: number;
     total?: number;
+    /** Next to `truncated`: a method on the path ran, and runs again when the call is repeated. */
+    called?: boolean;
     hint?: IHint;
     warning?: string;
     error?: string;
@@ -119,7 +124,7 @@ async function walkPath(
         return { path, error: `Invalid path: ${message}`, resolvedUpTo: "", ...(hint ? { hint } : {}) };
     }
 
-    const maxLength = request.maxLength ?? DEFAULT_MAX_LENGTH;
+    const maxLength = lengthLimit(request.maxLength);
     const hasValue = Object.prototype.hasOwnProperty.call(request, "value") && request.value !== undefined;
     if (hasValue && request.args) {
         return { path, error: "\"args\" and \"value\" are mutually exclusive: call a method, or assign a property, not both." };
@@ -158,11 +163,11 @@ async function walkPath(
                 ? buildMemberHelp(formatPath(walked), lastMember)
                 : undefined;
             if (!descriptor) {
-                if (memberHelp) return { path, result: memberHelp };
+                if (memberHelp) return { path, ...shapeResult(memberHelp, maxLength) };
                 return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to explain. Its value is shown instead.`, ...shapeAt(current, place, maxLength) };
             }
             const nodeHelp = await buildHelp(formatPath(walked), descriptor);
-            return { path, result: memberHelp ? `${memberHelp}\n\n${nodeHelp}` : nodeHelp };
+            return { path, ...shapeResult(memberHelp ? `${memberHelp}\n\n${nodeHelp}` : nodeHelp, maxLength) };
         }
 
         // Answered here, ahead of the restricted gate below, for the same reason `$help` is: a
@@ -172,7 +177,7 @@ async function walkPath(
             if (!descriptor) {
                 return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to describe. Its value is shown instead.`, ...shapeAt(current, place, maxLength) };
             }
-            return { path, result: await buildDescription(formatPath(walked), descriptor) };
+            return { path, ...shapeDescription(await buildDescription(formatPath(walked), descriptor), maxLength) };
         }
 
         const restricted = descriptor?.restricted?.();
@@ -274,21 +279,19 @@ async function walkPath(
                     } else if (!isLast && segments[i + 1].type === "help") {
                         // `<method>.$help`: prose, like every other `$help`.
                         walked.push(step);
-                        return { path, result: buildMemberHelp(formatPath(walked), member) };
+                        return { path, ...shapeResult(buildMemberHelp(formatPath(walked), member), maxLength) };
                     } else {
                         // Naming a method without calling it: describe it rather than invoking it.
                         walked.push(step);
                         const help = member.help?.trim();
-                        return {
-                            path,
-                            result: {
-                                kind: "method",
-                                signature: member.signature ?? `${name}()`,
-                                summary: member.summary,
-                                ...(help ? { help } : {}),
-                                note: callAdvice(formatPath(walked)),
-                            },
+                        const description = {
+                            kind: "method",
+                            signature: member.signature ?? `${name}()`,
+                            summary: member.summary,
+                            ...(help ? { help } : {}),
+                            note: callAdvice(formatPath(walked)),
                         };
+                        return { path, ...shapeResult(description, maxLength) };
                     }
                 }
                 reached = await value;
@@ -336,6 +339,7 @@ async function walkPath(
     return {
         path,
         ...shaped,
+        ...(shaped.truncated && walkedContainsCall ? { called: true } : {}),
         ...(warning ? { warning } : {}),
         ...(hint ? { hint } : {}),
     };

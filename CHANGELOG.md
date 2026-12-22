@@ -32,6 +32,32 @@ what needs the new version on both sides is named below.
 - `AI_VISION_VERSION` is generated from `package.json`.
 - A failing remote read under a path like `title()` (a property written as a call) no longer leaves an unhandled rejection.
 
+Results that fit. A cut result looks different from before; code that reads marks inside a result should see the README section
+"Results and their size".
+
+- **An object or list with one long text no longer reads as `{}` or `[]`.** The entries share `maxLength`: short ones stay whole, and long
+  ones are cut to what is left, with a mark such as `… [30000 chars total]`. `shown` equal to `total` means that only something inside
+  the entries was cut.
+- **`truncated` is set whenever something is missing**, at any depth. A list of more than 500 items at the top ends without the
+  `{ kind: "truncated" }` entry and has `shown` and `total` instead. A larger `maxLength` now also raises the limit of 500 items, so a
+  program that asks for everything gets the whole list.
+- **`formatCallResult(answer)`**: the envelope as content blocks of a tool result, with every flag, image, event, warning and hint. A cut
+  names the call that gets the rest. New `called` next to `truncated`: a method ran, and runs again when the call is repeated.
+- **`$help`, `$describe` and method descriptions keep to `maxLength`.** A cut `$describe` has `membersTotal` and `childrenTotal`. A program that
+  reads `$describe` as data passes `maxLength: Infinity`, or a very large number through JSON. The `… +N more` line names one child to
+  read when the node has `index()`.
+- **`resolveTimeout`**: the timeout and the level it came from. It and `resolveTimeoutMs` skip values that are not positive numbers. A timeout
+  too long for a timer becomes the longest possible one; a timer fired at once with it.
+- The summary of a node inside a list or object is shaped like any other value. It was copied as it was, with the fields of class
+  instances, and a cycle or a bigint in it made the whole result unreadable.
+- A getter or `summarize()` that throws inside a value gives `{ kind: "error", message }` in its place, and the rest is shown. An invalid
+  date is `Invalid Date`.
+- `NaN` and `Infinity` are text; they became `null`. Plain objects, dates, maps, sets and errors from a frame or another context are shown.
+  A map whose keys are not names is a list of `{ key, value }`. Binary data is shown as its size.
+- A `maxLength` that is not a positive number gives the default.
+- Data nested deeper than 12 levels is cut; the limit was 8.
+- A large value is read only as far as it is shown: an object with 500,000 keys took over a second.
+
 ## 1.6.2
 
 Fixes only; every declared member keeps working under the paths that worked before.

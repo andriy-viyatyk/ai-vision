@@ -37,6 +37,8 @@ export interface IChildrenCap {
     readonly limit: number;
     /** Replaces the default advice after `… +N more — `. */
     readonly more?: string;
+    /** The node has `index()`: the default advice then names a child to read. */
+    readonly indexable?: boolean;
 }
 
 /** The children cap a descriptor asks for: `childrenLimit` (default 20) and `childrenMore`. */
@@ -50,7 +52,7 @@ export function childrenCapOf(descriptor: IAiVisionDescriptor): IChildrenCap {
     const more = typeof descriptor.childrenMore === "string" && descriptor.childrenMore.trim()
         ? oneLine(descriptor.childrenMore)
         : undefined;
-    return { limit, ...(more ? { more } : {}) };
+    return { limit, ...(more ? { more } : {}), ...(descriptor.index ? { indexable: true } : {}) };
 }
 
 function capChildren(children: readonly IAiChild[], cap: IChildrenCap | undefined): { shown: readonly IAiChild[]; rest: number } {
@@ -63,13 +65,24 @@ function headline(descriptor: IAiVisionDescriptor): string {
     return `${oneLine(descriptor.kind)} — ${oneLine(descriptor.summary)}${originMark(descriptor.origin)}`;
 }
 
-/** `  … +N more — <advice>`; `describePath` undefined means the list is relative to an unnamed object. */
-function moreLine(rest: number, cap: IChildrenCap, describePath: string | undefined): string {
-    const advice = cap.more
-        ?? (describePath === undefined
-            ? `full list: "$describe" on this object (its "children" field).`
-            : `full list: call "${describePath ? `${describePath}.$describe` : "$describe"}" (its "children" field).`);
-    return `  … +${rest} more — ${advice}`;
+/**
+ * `  … +N more — <advice>`. The list in `$describe` is cut too when it is long, so the advice says how
+ * to get more of it, and names one child to read where the node takes a key.
+ * @param path of the node; `undefined` means the list is relative to an unnamed object.
+ * @param next the first child that is not listed.
+ */
+function moreLine(rest: number, cap: IChildrenCap, path: string | undefined, next: IAiChild | undefined): string {
+    return `  … +${rest} more — ${cap.more ?? defaultMoreAdvice(cap, path, next)}`;
+}
+
+function defaultMoreAdvice(cap: IChildrenCap, path: string | undefined, next: IAiChild | undefined): string {
+    const list = path === undefined
+        ? `full list: "$describe" on this object (its "children" field)`
+        : `full list: call "${path ? `${path}.$describe` : "$describe"}" (its "children" field)`;
+    const one = cap.indexable && path && next?.segment?.startsWith("[")
+        ? `read one by its key, as in ${joinChildPath(path, next.segment)}; `
+        : "";
+    return `${one}${list}, with a larger maxLength if that is cut.`;
 }
 
 function childLine(prefix: string, child: IAiChild): string {
@@ -85,7 +98,7 @@ export function formatChildren(path: string, children: readonly IAiChild[], cap?
     if (children.length === 0) return "";
     const { shown, rest } = capChildren(children, cap);
     const lines = shown.map(child => childLine(joinChildPath(path, child.segment), child));
-    if (rest > 0 && cap) lines.push(moreLine(rest, cap, path));
+    if (rest > 0 && cap) lines.push(moreLine(rest, cap, path, children[shown.length]));
     return `children (live):\n${lines.join("\n")}`;
 }
 
@@ -93,7 +106,7 @@ function formatRelativeChildren(children: readonly IAiChild[], cap?: IChildrenCa
     if (children.length === 0) return "";
     const { shown, rest } = capChildren(children, cap);
     const lines = shown.map(child => childLine(child.segment, child));
-    if (rest > 0 && cap) lines.push(moreLine(rest, cap, undefined));
+    if (rest > 0 && cap) lines.push(moreLine(rest, cap, undefined, undefined));
     return `children (relative to this object):\n${lines.join("\n")}`;
 }
 
@@ -272,9 +285,12 @@ export interface IAiDescription {
     readonly summary: string;
     /** Visible members, including their `help` and `group` fields. */
     readonly members: readonly IAiMember[];
+    /** How many members there are, when `maxLength` cut the list. */
+    readonly membersTotal?: number;
     /** Every live child: `$describe` is never capped by `childrenLimit`. */
     readonly children: readonly IAiDescriptionChild[];
-    /** How many children there are, when a remote model has more than one answer carries. */
+    /** How many children there are, when `maxLength` cut the list, or a remote model has more than one
+     *  answer carries. */
     readonly childrenTotal?: number;
     /** `IAiVisionDescriptor.origin`. */
     readonly origin?: string;
@@ -290,7 +306,8 @@ export interface IAiDescription {
     readonly restricted?: string;
 }
 
-/** The structured `$describe` rendering: the `$help` descriptor as data rather than prose. */
+/** The structured `$describe` rendering: the `$help` descriptor as data rather than prose. Complete;
+ *  `shapeDescription` bounds it. */
 export async function buildDescription(path: string, descriptor: IAiVisionDescriptor): Promise<IAiDescription> {
     const help = typeof descriptor.help === "function" ? descriptor.help() : descriptor.help;
     const children = await descriptor.children?.() ?? [];
