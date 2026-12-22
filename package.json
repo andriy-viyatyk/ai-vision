@@ -45,8 +45,9 @@
     "./dist/dom/ui-highlight.js"
   ],
   "scripts": {
-    "build": "node scripts/generate-highlight-source.mjs && tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "build": "node scripts/generate-version.mjs && node scripts/generate-highlight-source.mjs && tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "clean": "node scripts/clean.mjs",
+    "version": "node scripts/generate-version.mjs && git add src/core/version.generated.ts",
     "prepublishOnly": "npm run build"
   },
   "devDependencies": {

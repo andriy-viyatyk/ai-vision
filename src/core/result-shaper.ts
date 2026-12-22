@@ -1,3 +1,4 @@
+import type { DataKey, ICutFlags, RemoteAnswer } from "./remote-data.js";
 import { getAiVision } from "./types.js";
 
 /**
@@ -51,6 +52,85 @@ export function shapeResult(value: unknown, maxLength: number = DEFAULT_MAX_LENG
         return truncateArray(shaped, maxLength, arrayInfo.total, arrayInfo.hasMarker);
     }
     return truncateObject(shaped, maxLength);
+}
+
+/** The result for what a remote answered: bounded like any other value, and with what the remote said
+ *  it had left out, which this side cannot see. */
+export function shapeRemoteAnswer(answer: RemoteAnswer, maxLength: number): IShapedResult {
+    const shaped = shapeResult(answer.value, maxLength);
+    if (!answer.flags.truncated) return shaped;
+    return { ...shaped, ...answer.flags, ...(shaped.shown !== undefined ? { shown: shaped.shown } : {}) };
+}
+
+// ── What a read shows, step by step ─────────────────────────────────────────────────────────────
+
+/**
+ * Follows `keys` through what `shapeResult` would show of `value`: entries of plain objects, arrays,
+ * maps and sets, and the summary of a described node. Never what a read hides: members of a class
+ * instance, functions, inherited names. Stops at the first key that is not there.
+ */
+export async function followShown(value: unknown, keys: readonly DataKey[]): Promise<{ value: unknown; followed: number }> {
+    let current = await value;
+    let followed = 0;
+    for (const key of keys) {
+        const entry = shownEntry(await shownValue(current), key);
+        if (!entry) break;
+        current = await entry.value ?? null;
+        followed++;
+    }
+    return { value: current, followed };
+}
+
+/** The value itself, or the summary that stands for a described node. */
+export async function shownValue(value: unknown): Promise<unknown> {
+    const descriptor = getAiVision(value);
+    if (!descriptor) return value;
+    return descriptor.summarize ? await descriptor.summarize() : { kind: descriptor.kind };
+}
+
+function shownEntry(value: unknown, key: DataKey): { value: unknown } | undefined {
+    if (typeof value !== "object" || value === null) return undefined;
+    if (value instanceof Set) return shownEntry([...value], key);
+    if (value instanceof Map) return shownEntry(Object.fromEntries(value), key);
+    if (value instanceof Error) return shownEntry({ kind: "error", message: value.message }, key);
+    if (Array.isArray(value)) {
+        if (key === "length") return { value: value.length };
+        return typeof key === "number" && key >= 0 && key < value.length ? { value: value[key] } : undefined;
+    }
+    if (!isPlainObject(value) || !Object.prototype.propertyIsEnumerable.call(value, String(key))) return undefined;
+    const entry = (value as Record<string, unknown>)[String(key)];
+    return typeof entry === "function" ? undefined : { value: entry };
+}
+
+// ── Marks of a cut inside a value ───────────────────────────────────────────────────────────────
+
+const DEPTH_LIMIT_NOTE = "depth limit";
+const MORE_ITEMS = /^(\d+) more items$/;
+
+function moreItemsMarker(count: number): object {
+    return { kind: "truncated", note: `${count} more items` };
+}
+
+/** How many items the marker at the end of a shaped list stands for; 0 for a list without one. */
+function countMoreItems(items: readonly unknown[]): number {
+    if (items.length !== MAX_ARRAY_ITEMS + 1) return 0;
+    const last = items[MAX_ARRAY_ITEMS] as { kind?: unknown; note?: unknown } | null | undefined;
+    const match = last?.kind === "truncated" && typeof last.note === "string" ? MORE_ITEMS.exec(last.note) : null;
+    return match ? Number(match[1]) : 0;
+}
+
+/** A list that a remote shaped, without the marker at its end; the marker's count becomes flags. */
+export function liftMoreItems(value: unknown): { value: unknown; flags: ICutFlags } {
+    const more = Array.isArray(value) ? countMoreItems(value) : 0;
+    if (!more) return { value, flags: {} };
+    const items = (value as unknown[]).slice(0, MAX_ARRAY_ITEMS);
+    return { value: items, flags: { truncated: true, shown: items.length, total: items.length + more } };
+}
+
+/** True for a list or object inside a shaped value that stands for more than it holds. */
+export function isCutInside(value: unknown): boolean {
+    if (Array.isArray(value)) return countMoreItems(value) > 0;
+    return (value as { note?: unknown } | null | undefined)?.note === DEPTH_LIMIT_NOTE;
 }
 
 /** A top-level `{ type: "image", data, mimeType }` record, e.g. a screenshot. Only the top level is
@@ -177,7 +257,7 @@ function shapeValue(value: unknown, depth: number, ancestors: WeakSet<object>, m
         }
         return summary;
     }
-    if (depth >= MAX_DEPTH) return { kind: Array.isArray(object) ? "array" : "object", note: "depth limit" };
+    if (depth >= MAX_DEPTH) return { kind: Array.isArray(object) ? "array" : "object", note: DEPTH_LIMIT_NOTE };
     ancestors.add(object);
     try {
         return shapeContainer(object, depth, ancestors, maxLength);
@@ -189,7 +269,7 @@ function shapeValue(value: unknown, depth: number, ancestors: WeakSet<object>, m
 function shapeContainer(object: object, depth: number, ancestors: WeakSet<object>, maxLength: number): unknown {
     if (Array.isArray(object)) {
         const items = object.slice(0, MAX_ARRAY_ITEMS).map(item => shapeValue(item, depth + 1, ancestors, maxLength));
-        if (object.length > MAX_ARRAY_ITEMS) items.push({ kind: "truncated", note: `${object.length - MAX_ARRAY_ITEMS} more items` });
+        if (object.length > MAX_ARRAY_ITEMS) items.push(moreItemsMarker(object.length - MAX_ARRAY_ITEMS));
         return items;
     }
     if (object instanceof Date) return object.toISOString();

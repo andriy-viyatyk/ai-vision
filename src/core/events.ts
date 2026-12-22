@@ -1,3 +1,5 @@
+import { oneLine } from "./text.js";
+
 export interface IAiEvent {
     readonly seq: number;
     readonly time: string;
@@ -16,7 +18,8 @@ export interface IAiEventsBlock {
     readonly shown: number;
     /** How many entries were unseen in total (>= shown). */
     readonly unseen: number;
-    /** True when the caller's cursor had fallen off the tail of the ring. */
+    /** True when events were lost for this caller: its cursor had fallen off the tail of the ring,
+     *  or came from another log. */
     readonly dropped: boolean;
 }
 
@@ -51,7 +54,7 @@ export class EventLog {
     public constructor(options: IEventLogOptions = {}) {
         const requestedCap = options.cap ?? 200;
         this.cap = Number.isFinite(requestedCap) ? Math.max(1, Math.floor(requestedCap)) : 200;
-        this.hostOrigin = options.hostOrigin ?? "host";
+        this.hostOrigin = oneLine(options.hostOrigin ?? "host");
         this.recentPath = options.recentPath ?? "events.recent()";
     }
 
@@ -63,6 +66,7 @@ export class EventLog {
         return this.nextSeq - 1;
     }
 
+    /** Adds an entry. Its texts are put on one line: the formatted block has one line per event. */
     public push(entry: {
         kind: string;
         text: string;
@@ -73,10 +77,10 @@ export class EventLog {
         const stored: IAiEvent = {
             seq: this.nextSeq++,
             time: entry.time ?? new Date().toISOString(),
-            kind: entry.kind,
-            ...(entry.path !== undefined ? { path: entry.path } : {}),
-            text: entry.text,
-            origin: entry.origin ?? this.hostOrigin,
+            kind: oneLine(entry.kind),
+            ...(entry.path !== undefined ? { path: oneLine(entry.path) } : {}),
+            text: oneLine(entry.text),
+            origin: oneLine(entry.origin ?? this.hostOrigin),
         };
         this.entries.push(stored);
         if (this.entries.length > this.cap) this.entries.shift();
@@ -95,12 +99,19 @@ export class EventLog {
         return this.entries.slice(Math.max(0, this.entries.length - count)).reverse();
     }
 
+    /** Entries after `seq`. For a `seq` of another log, see `unseen`. */
     public since(seq: number, limit?: number): readonly IAiEvent[] {
-        const found = this.entries.filter(entry => entry.seq > seq);
+        const found = this.unseen(seq).entries;
         return limit === undefined ? found : found.slice(0, normalizeLimit(limit));
     }
 
+    /**
+     * What a caller with this cursor has not seen. A cursor above `lastSeq` was given by another log,
+     * for example the one this host had before a reload: then every entry is unseen, and events may
+     * have been lost with the other log, so `dropped` is true.
+     */
     public unseen(cursor: number): { entries: readonly IAiEvent[]; dropped: boolean } {
+        if (cursor > this.lastSeq) return { entries: [...this.entries], dropped: true };
         const oldest = this.entries[0];
         return {
             entries: this.entries.filter(entry => entry.seq > cursor),

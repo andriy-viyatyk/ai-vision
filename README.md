@@ -171,7 +171,7 @@ const proxy = createRemoteProxy(shape, send);
 const answer = await resolveCall(proxy, { path: "items[0].title" });
 ```
 
-The engine stays on the host and only the shape crosses the boundary. Hint paths stay correct by construction, no string rewriting is needed, and there is one resolver engine and one schema version. The remote party shapes leaf results before sending them; hosts should still enforce transport timeouts. A writable proxy assignment is fire-and-forget, so a setter failure is reported through `onError` and becomes visible on a later read.
+The engine stays on the host and only the shape crosses the boundary. Hint paths stay correct by construction, no string rewriting is needed, and there is one resolver engine and one schema version. The remote party shapes each result before it sends it, so the host asks for exactly what a path names: `items[0].title` is one request that answers with the title, at the `maxLength` of the call, and a cut value keeps its `truncated`, `shown`, `total` or `totalLength`. Hosts should still enforce transport timeouts. A writable proxy assignment is fire-and-forget, so a setter failure is reported through `onError` and becomes visible on a later read.
 
 ## Reference
 
@@ -200,6 +200,7 @@ Every exposed node carries `aiVision: IAiVisionDescriptor`:
 | `help` | Long-form text, or a synchronous function returning it, for `<path>.$help`. |
 | `identity` | Optional synchronous function returning the node's canonical root-relative path. |
 | `children` | Optional synchronous or async live child listing; it must be cheap and side-effect free. |
+| `origin` | Optional short name of who wrote this node, when it is not the host, e.g. `page`. The first line of its hint and `$help` and its search results end in `[written by the page]`. `createRemoteProxy` sets it. |
 | `restricted` | Optional synchronous gate returning text; the whole subtree then stops resolving. |
 | `index` | Optional synchronous lookup for `items[3]` or `items["id"]`; `undefined` means no item. |
 | `provide` | Optional synchronous provider for advertised values not implemented on the target. |
@@ -221,6 +222,8 @@ Each `IAiMember` has:
 | `hidden` | The member resolves normally but is left out of discovery: hints, `$help`, `$describe`, `helpSearch` and "Did you mean" suggestions. Use it for aliases of listed members and host-internal members. It crosses `remote`. |
 | `help` | Optional long-form text for this member. Never printed in member lists; returned by `<path>.<member>.$help`, carried in `$describe` members, and indexed by `helpSearch`. It crosses `remote`. |
 | `group` | Optional key of a shared member group (see [Hints and the session set](#hints-and-the-session-set)). It crosses `remote`. |
+
+Texts that a hint prints on one line (`kind`, `summary`, `signature`, `caution`, titles, child entries) stay on one line: a line break in them becomes a space. `help` and `overview` keep their lines. An object with an `aiVision` value is a node only when that value has a string `kind` and a `members` array; otherwise it is plain data.
 
 The resolver awaits every hop, including async properties and calls. Discovery metadata is synchronous: `members`, `index`, `provide`, and `restricted` are called synchronously (while `children` and `summarize` may be async). A descriptor member must be declared, unless a live `children()` segment authorizes that child; plain values without descriptors allow ordinary property access.
 
@@ -320,12 +323,13 @@ the same walk, returned as data for a program — a tree view, a generated clien
 
 ```js
 await resolveCall(root, { path: "pages[0].editor.$describe" });
-// → { path, kind, summary, members[], children[], groups?, overview?, help?, identity?, restricted? }
+// → { path, kind, summary, members[], children[], childrenTotal?, origin?, groups?, overview?, help?, identity?, restricted? }
 ```
 
 Each child carries the absolute `path` it resolves at alongside its raw `segment`, so a consumer
 building a tree does not re-implement `joinChildPath`. Members carry their `help` and `group`, and
-`children` is never capped by `childrenLimit`. Like `$help`, `$describe` must be the last
+`children` is never capped by `childrenLimit`. Only a remote model with more than 2,000 children in one node
+sends a part of them; `childrenTotal` then says how many there are. Like `$help`, `$describe` must be the last
 segment, is answered by remote hosts as well as local roots, and answers *ahead* of the
 `restricted()` gate — a restricted node describes itself, carries its `restricted` text, and
 still resolves nothing beneath it.
@@ -338,16 +342,46 @@ to change, whereas the `$describe` shape is a contract. Hosts are advised not to
 
 `IAiVisionShape` is `{ schemaVersion, root }`. An `IAiNodeShape` contains `kind`, `summary`, optional `overview` and resolved `help`, `members`, optional `groups`, `childrenLimit` (`null` for "list all", since JSON has no `Infinity`) and `childrenMore`, optional element declarations, `indexable`, `hasChildren`, and an optional `item` shape. An `IAiMemberShape` contains the `IAiMember` fields (including the optional `help` and `group`) plus optional `indexable`, `timeoutMs`, nested `node`, and indexed `item`. Values, functions, and live children are fetched per request; the shape contains structure only.
 
-The wire request is `IAiRemoteRequest`: `{ action, path, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
+The wire request is `IAiRemoteRequest`: `{ action, path, into?, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, into?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
 
 | Resolver operation | Request | Remote operation |
 |---|---|---|
 | Read property | `ai:get { path }` | Walk segments and return the value. |
+| Read inside a value | `ai:get { path, into }`, `ai:invoke { path, args, into }` | The same, then follow the keys of `into` in the value. |
 | Assign property | `ai:set { path, value }` | Walk and assign a declared writable member. |
 | Invoke method | `ai:invoke { path, args }` | Walk, call, await, and return. |
 | Index hop | Part of `path`, such as `items[3]` | Use `index()`, an array, or a `Map`. |
 | Live children | `ai:children { path }` | Call `children()`. |
-| Screen controls | `ai:elements` / `ai:highlight { view, name, message }` | Resolve visibility and draw the remote overlay. |
+| Screen controls | `ai:elements` / `ai:highlight { name, message }` | Resolve visibility and draw the remote overlay. Only for a node that declares `elements`; on any other node, members with these names are ordinary ones. |
+
+**`path` and `into`.** `path` always names one member of the model, by its full path, and `action` says what happens to it.
+A host that decides by these two sees every member that is read, assigned or called. What the agent writes after a
+member that is plain data travels in `into`, a list of keys: `rows[2500].title` is
+`{ action: "ai:get", path: "rows", into: [2500, "title"] }`. Such keys only read, and only what a read of the whole value would
+show: entries of plain objects, arrays, maps and sets, the `length` of a list, and the summary of a described node; never a
+member of a class instance. The answer's `into` is the number of keys that were followed. When it is smaller than asked,
+the next key does not exist and `result` is an empty stand-in. A remote before 1.7 ignores `into` and answers with the whole
+value; the host then follows the keys itself, and asks again with the full path for something that was cut off.
+
+**Old and new.** Both sides may run different versions of the package within schema major `1`. A complete answer to a path into a
+cut method result needs 1.7 on both sides; with an older remote it is an error that says so.
+
+**What the host accepts.** A remote is another party, so `createRemoteProxy` checks what it sends. It throws for a shape that is
+not usable (a wrong type, another schema major). Inside a usable shape it drops members and elements with an invalid or
+duplicate name, and reports them to `onWarning`. The names `$help`, `$describe`, `__proto__`, `aiVision` and `__aiVisionPath` are
+reserved. Texts for one line are put on one line, and everything has a limit (`REMOTE_LIMITS`). An answer that is not one becomes an error. The
+content of an answer is always data: an `aiVision` key in it does not make a node. The same checks are exported, for a host that
+keeps or compares shapes, or handles signals itself:
+
+| Function | Returns |
+|---|---|
+| `parseRemoteShape(value, onWarning?)` | A clean copy of the shape, or `undefined`. An element keeps its optional `view`; other unknown fields are dropped. |
+| `parseRemoteResponse(value)` | A valid `IAiRemoteResponse`; `{ ok: false, error }` for anything else. |
+| `parseHostSignal(value)` | The `IAiHostSignal` in an object or a JSON text, its `text` on one line and at most 512 characters, or `undefined`. |
+
+**Who wrote it.** `originNote` is added to the `$help` of every node of the model. `origin` names the author: each node's first line
+in hints, `$help` and search results then ends in `[written by the page]`. With an `originNote` and no `origin`, it reads
+`[written by the remote]`.
 
 `createRemoteProxy` accepts `revalidate`, called before every remote request. Return `true` or
 `undefined` to continue, `false` to use the default stale-shape error, or a string to use that
@@ -357,7 +391,7 @@ error message. A rejected revalidation is passed through unchanged.
 
 `EventLog` is a bounded event ring. Push entries with a kind, one-line text, and optional path,
 origin, and time. `recent()` returns newest first. `since()` and `unseen()` return older entries
-first. `format(cursor)` produces an `ICallResult.events` block and advances the cursor past every
+first. The texts of an entry are put on one line. `format(cursor)` produces an `ICallResult.events` block and advances the cursor past every
 unseen entry, including entries represented only by the count line. Remote origins are labelled.
 
 The formatter output is:
@@ -374,10 +408,17 @@ If the cursor fell off the ring, the block starts with `Older events were droppe
 read events.recent() for what is still held.` Both lines name `events.recent()`; when your model
 keeps the log at another path, set it with `new EventLog({ recentPath: "log.recent()" })`.
 
+A cursor above `lastSeq` was given by another log, for example the one your host had before a reload. Then every entry
+is unseen and `dropped` is true. When a host keeps cursors longer than its log, store them per log: once the new log has
+passed the old cursor, the two cannot be told apart.
+
 ### Remote version and signals
 
 `IAiVisionRemote.version` starts at `1` and increments after every `refresh()`. The value is a
-live getter. `refresh()` emits a shape signal after rebuilding the shape. `remote.notify(text)`
+live getter. `refresh()` emits a shape signal after rebuilding the shape. A published model
+(`publish` is not `false`, in a browser) also emits one right after `expose()` returns, so a host hears
+of a model that appears late. When it takes the place of another published model, it counts on from
+that version and disposes the other one. `remote.notify(text)`
 emits a notify signal without changing the shape. Disposed remotes emit nothing.
 
 The default signal global is `AI_VISION_HOST_SIGNAL`, whose value is `__aiVisionHostSignal`. A

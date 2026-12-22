@@ -8,9 +8,10 @@ import {
     formatPath,
     getAiVision,
     parsePath,
-    shapeResult,
 } from "../core/index.js";
 import { assertAppName, isLiveChildMember, memberInBrackets, memberSegment, readItem, readMember } from "../core/node-access.js";
+import { parseChildren } from "../core/remote-intake.js";
+import { followShown, shapeResult, shownValue } from "../core/result-shaper.js";
 import type {
     IAiHostSignal,
     IAiElementDeclaration,
@@ -49,13 +50,19 @@ declare global {
     }
 }
 
+type SuccessResponse = Extract<IAiRemoteResponse, { ok: true }>;
 type ParsedPath = ReturnType<typeof parsePath>;
+
+/** The version of the last model this script published. A model that takes the place of another
+ *  counts on, also when the other one was disposed first. */
+let publishedVersion = 0;
 
 export function expose(root: object, options: IExposeOptions = {}): IAiVisionRemote {
     const onWarning = options.onWarning ?? ((message: string) => console.warn(message));
     const hostSignalName = options.hostSignalName ?? AI_VISION_HOST_SIGNAL;
+    const publishes = options.publish !== false && typeof window !== "undefined";
     let shape = describeRoot(root, onWarning);
-    let version = 1;
+    let version = publishes ? replacePublished(onWarning) + 1 : 1;
     let disposed = false;
 
     const remote: IAiVisionRemote = {
@@ -69,6 +76,7 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
             if (!disposed) {
                 shape = describeRoot(root, onWarning);
                 version++;
+                if (publishes) publishedVersion = version;
                 emitSignal({ type: "shape", version, schemaVersion: AI_VISION_SCHEMA_VERSION });
             }
         },
@@ -83,8 +91,17 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
         },
     };
 
-    if (options.publish !== false && typeof window !== "undefined") {
+    if (publishes) {
         window.__aiVision = remote;
+        publishedVersion = version;
+        const published = version;
+        // After this call returns: a signal callback may use its result. A `refresh()` that came
+        // first has sent the signal already.
+        queueMicrotask(() => {
+            if (!disposed && version === published) {
+                emitSignal({ type: "shape", version, schemaVersion: AI_VISION_SCHEMA_VERSION });
+            }
+        });
     }
     return remote;
 
@@ -115,8 +132,7 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
                 const node = await resolvePath(modelRoot, request.path);
                 assertNotRestricted(node);
                 const descriptor = getAiVision(node);
-                const result = descriptor?.children ? await descriptor.children() : [];
-                return shapedSuccess(result, request.maxLength);
+                return childrenAnswer(descriptor?.children ? await descriptor.children() : [], onWarning);
             }
 
             if (request.action === "ai:elements" || request.action === "ai:highlight") {
@@ -124,11 +140,13 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
                 assertNotRestricted(node);
                 const descriptor = getAiVision(node);
                 const name = request.action === "ai:elements" ? "elements" : "highlight";
-                const provided = descriptor?.provide?.(name);
+                const provided = descriptor?.provide?.(name)
+                    ?? (descriptor?.members.some(member => member.name === name) ? { value: readMember(node, descriptor, name) } : undefined);
                 if (!provided) throw new Error(request.action + " is not available at " + request.path + ".");
                 if (request.action === "ai:highlight") {
                     if (typeof provided.value !== "function") throw new Error("The remote highlight member is not callable.");
-                    const result = await (provided.value as (name: string, message?: string) => unknown)(
+                    const result = await (provided.value as (name: string, message?: string) => unknown).call(
+                        node,
                         request.name ?? "",
                         request.message,
                     );
@@ -159,20 +177,31 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
 
             if (request.action === "ai:invoke") {
                 const result = await invokePath(modelRoot, request.path, request.args ?? []);
-                return shapedSuccess(result, request.maxLength);
+                return await answerInto(result, request)
+                    ?? shapedSuccess(result, request.maxLength);
             }
 
             const resolved = await resolvePath(modelRoot, request.path);
-            const descriptor = getAiVision(resolved);
-            const result = descriptor?.summarize
-                ? await descriptor.summarize()
-                : resolved;
-            return shapedSuccess(result, request.maxLength);
+            return await answerInto(resolved, request)
+                ?? shapedSuccess(await shownValue(resolved), request.maxLength);
         } catch (error) {
             const code = errCode(error);
             return { ok: false, error: errMessage(error), ...(code ? { code } : {}) };
         }
     }
+}
+
+/** Retires the model at `window.__aiVision`, if any, and returns the last version a host can know. */
+function replacePublished(onWarning: (message: string) => void): number {
+    const previous = window.__aiVision as Partial<IAiVisionRemote> | undefined;
+    try {
+        const known = previous?.version;
+        if (typeof known === "number" && Number.isFinite(known)) publishedVersion = Math.max(publishedVersion, known);
+        previous?.dispose?.();
+    } catch (error) {
+        onWarning("The replaced AiVision model could not be disposed: " + errMessage(error));
+    }
+    return publishedVersion;
 }
 
 function describeRoot(root: object, onWarning: (message: string) => void): IAiVisionShape {
@@ -390,6 +419,35 @@ function assertNotRestricted(node: unknown): void {
     if (restricted) throw new Error(restricted);
 }
 
-function shapedSuccess(value: unknown, maxLength: number | undefined): IAiRemoteResponse {
-    return { ok: true, ...shapeResult(value, maxLength) };
+function shapedSuccess(value: unknown, maxLength: unknown): SuccessResponse {
+    return { ok: true, ...shapeResult(value, typeof maxLength === "number" && maxLength > 0 ? maxLength : undefined) };
+}
+
+/**
+ * The answer for the keys of `request.into`, or `undefined` when there are none. A key that does not
+ * exist is not an error here: the host has the whole path and says it in its own words, from an
+ * empty stand-in for the value that was reached.
+ */
+async function answerInto(value: unknown, request: IAiRemoteRequest): Promise<SuccessResponse | undefined> {
+    const { into } = request;
+    if (!Array.isArray(into) || into.length === 0) return undefined;
+    const { value: reached, followed } = await followShown(value, into as readonly (string | number)[]);
+    if (followed < into.length) return { ok: true, result: emptyLike(reached), into: followed };
+    return { ...shapedSuccess(await shownValue(reached), request.maxLength), into: followed };
+}
+
+function emptyLike(value: unknown): unknown {
+    if (Array.isArray(value) || value instanceof Set) return [];
+    return typeof value === "object" && value !== null ? {} : null;
+}
+
+/** All children, up to the limit that a host accepts. They are a list of paths, not a value to
+ *  read, so `maxLength` does not cut them. */
+function childrenAnswer(list: unknown, onWarning: (message: string) => void): SuccessResponse {
+    const { children, rest } = parseChildren(list, onWarning);
+    return {
+        ok: true,
+        result: children,
+        ...(rest > 0 ? { truncated: true, shown: children.length, total: children.length + rest } : {}),
+    };
 }

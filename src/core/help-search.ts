@@ -1,6 +1,7 @@
 ﻿import { joinChildPath, parsePath } from "./path-parser.js";
 import { formatMember } from "./hint.js";
 import { isLiveChildMember, memberInBrackets, readItem, readMember } from "./node-access.js";
+import { oneLine, originMark } from "./text.js";
 import { getAiVision, visibleMembers } from "./types.js";
 import type { IAiVisionDescriptor } from "./types.js";
 
@@ -84,11 +85,11 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
         }
         for (const child of await descriptor.children?.() ?? []) {
             const childPath = joinChildPath(path, child.segment);
-            const childLine = `${childPath} - ${child.kind}: ${child.summary}`;
+            const childLine = `${childPath} - ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
             addCandidate(childLine, queryTokens, {
                 path: childPath,
                 kind: child.kind,
-                matchedLine: childLine,
+                matchedLine: childLine + originMark(descriptor.origin),
                 origin: "child-entry",
             }, candidates, () => traversalOrder++);
             if (child.restricted) continue;
@@ -109,9 +110,10 @@ function collectKindHits(
     candidates: SearchCandidate[],
     nextOrder: () => number,
 ): void {
-    const nodeLine = `${descriptor.kind} - ${descriptor.summary}`;
+    const written = originMark(descriptor.origin);
+    const nodeLine = `${oneLine(descriptor.kind)} - ${oneLine(descriptor.summary)}`;
     addCandidate(nodeLine, queryTokens, {
-        path: path || "(root)", kind: descriptor.kind, matchedLine: nodeLine, origin: "kind-summary",
+        path: path || "(root)", kind: descriptor.kind, matchedLine: nodeLine + written, origin: "kind-summary",
     }, candidates, nextOrder);
 
     for (const member of visibleMembers(descriptor.members)) {
@@ -119,7 +121,7 @@ function collectKindHits(
         addCandidate(`${member.name} ${line}`, queryTokens, {
             path: joinChildPath(path, member.kind === "method" ? `${member.name}()` : member.name),
             kind: descriptor.kind,
-            matchedLine: line,
+            matchedLine: line + written,
             origin: "member",
         }, candidates, nextOrder);
         // A member's own help is indexed like a node's help: per line, in the lowest origin tier,
@@ -129,7 +131,7 @@ function collectKindHits(
             addCandidate(`${member.name} ${helpLine}`, queryTokens, {
                 path: `${joinChildPath(path, member.name)}.$help`,
                 kind: descriptor.kind,
-                matchedLine: helpLine.trim(),
+                matchedLine: helpLine.trim() + written,
                 origin: "help-text",
             }, candidates, nextOrder);
         }
@@ -146,7 +148,7 @@ function collectKindHits(
         addCandidate(matchedText, queryTokens, {
             path: joinChildPath(path, "elements"),
             kind: descriptor.kind,
-            matchedLine: `${line} Show it to the user with ${joinChildPath(path, `highlight("${element.name}")`)}.`,
+            matchedLine: `${line} Show it to the user with ${joinChildPath(path, `highlight("${element.name}")`)}.${written}`,
             origin: "element",
         }, candidates, nextOrder);
     }
@@ -158,7 +160,7 @@ function collectKindHits(
             addCandidate(line, queryTokens, {
                 path: path ? `${path}.$help` : "$help",
                 kind: descriptor.kind,
-                matchedLine: line.trim(),
+                matchedLine: line.trim() + written,
                 origin: "help-text",
             }, candidates, nextOrder);
         }

@@ -162,9 +162,10 @@ workflow, `doc/active-work.md` there) when Part 1 is released.
 - **Stable paths.** `pages[0]` is a position and changes; "trust this branch" must key on
   `identity()` where it exists. Nodes without `identity()` fall back to the walked path, which may
   be too broad or too narrow.
-- **Remote models** (boards, web pages, site extensions): does the host see each proxied member
-  call individually, or one forwarded request? If forwarded as a whole, the hook needs the full
-  remote path from the proxy. Also: should a board's own model be trusted by default once the user
+- **Remote models** (boards, web pages, site extensions): the host sees each proxied member on its own.
+  The walk stays on the host, and only keys inside plain data are forwarded with a request (`into`,
+  since AV-005); they read and never assign or call. So a hook in the resolver sees every remote
+  member that is written or called, with its full path. Still open: should a board's own model be trusted by default once the user
   trusted the board?
 - **`caution` is free text.** A policy matching on it is fragile. Consider a structured field on
   `IAiMember` (e.g. `effect?: "read" | "write" | "destructive" | "external"`) alongside `caution`,

@@ -12,6 +12,8 @@
  *   so without side effects; the resolver never probes getters it was not asked for.
  */
 
+import { isRemoteData } from "./remote-data.js";
+
 export interface IAiMember {
     readonly name: string;
     readonly kind: "property" | "method";
@@ -132,6 +134,12 @@ export interface IAiVisionDescriptor {
     readonly help?: string | (() => string);
     /** Canonical root-relative path for a returned node, when it is addressable. */
     readonly identity?: () => string | undefined;
+    /**
+     * Who wrote this node's texts and values, when it is not the host: `page`, `board`. The first
+     * line of its hint and `$help` and its search results then end in `[written by the page]`.
+     * `createRemoteProxy` sets it.
+     */
+    readonly origin?: string;
     /** Dynamic children that exist right now. Must be cheap and side-effect free. */
     children?(): readonly IAiChild[] | Promise<readonly IAiChild[]>;
     /**
@@ -165,9 +173,10 @@ export interface IAiVisible {
 }
 
 export function isAiVisible(value: unknown): value is IAiVisible {
-    if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
-    const descriptor = (value as { aiVision?: unknown }).aiVision;
-    return !!descriptor && typeof descriptor === "object" && typeof (descriptor as IAiVisionDescriptor).kind === "string";
+    if (!value || (typeof value !== "object" && typeof value !== "function") || isRemoteData(value)) return false;
+    const descriptor = (value as { aiVision?: unknown }).aiVision as IAiVisionDescriptor | null | undefined;
+    return !!descriptor && typeof descriptor === "object"
+        && typeof descriptor.kind === "string" && Array.isArray(descriptor.members);
 }
 
 // ── Registry for objects we do not own ──────────────────────────────────────────────────────────

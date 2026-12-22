@@ -9,6 +9,8 @@ import {
 } from "./types.js";
 import { callAdvice } from "./node-access.js";
 import { joinChildPath } from "./path-parser.js";
+import { childrenTotal } from "./remote-data.js";
+import { oneLine, originMark } from "./text.js";
 
 /**
  * Hint text for a node. Two parts, matching the descriptor's two halves:
@@ -46,14 +48,19 @@ export function childrenCapOf(descriptor: IAiVisionDescriptor): IChildrenCap {
             ? Math.floor(declared)
             : DEFAULT_CHILDREN_LIMIT;
     const more = typeof descriptor.childrenMore === "string" && descriptor.childrenMore.trim()
-        ? descriptor.childrenMore.trim()
+        ? oneLine(descriptor.childrenMore)
         : undefined;
     return { limit, ...(more ? { more } : {}) };
 }
 
 function capChildren(children: readonly IAiChild[], cap: IChildrenCap | undefined): { shown: readonly IAiChild[]; rest: number } {
-    if (!cap || children.length <= cap.limit) return { shown: children, rest: 0 };
-    return { shown: children.slice(0, cap.limit), rest: children.length - cap.limit };
+    const shown = cap && children.length > cap.limit ? children.slice(0, cap.limit) : children;
+    return { shown, rest: childrenTotal(children) - shown.length };
+}
+
+/** The first line of a node: its kind and summary, and who wrote them when it was not the host. */
+function headline(descriptor: IAiVisionDescriptor): string {
+    return `${oneLine(descriptor.kind)} — ${oneLine(descriptor.summary)}${originMark(descriptor.origin)}`;
 }
 
 /** `  … +N more — <advice>`; `describePath` undefined means the list is relative to an unnamed object. */
@@ -66,8 +73,8 @@ function moreLine(rest: number, cap: IChildrenCap, describePath: string | undefi
 }
 
 function childLine(prefix: string, child: IAiChild): string {
-    const line = `  ${prefix} — ${child.kind}: ${child.summary}`;
-    return child.restricted ? `${line} [restricted: ${child.restricted}]` : line;
+    const line = `  ${prefix} — ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
+    return child.restricted ? `${line} [restricted: ${oneLine(child.restricted)}]` : line;
 }
 
 /**
@@ -91,12 +98,12 @@ function formatRelativeChildren(children: readonly IAiChild[], cap?: IChildrenCa
 }
 
 export function formatMember(member: IAiMember): string {
-    const name = member.kind === "method" ? (member.signature ?? `${member.name}()`) : member.name;
+    const name = member.kind === "method" ? oneLine(member.signature ?? `${member.name}()`) : member.name;
     const flags: string[] = [];
     if (member.writable) flags.push("writable");
-    if (member.caution) flags.push(`CAUTION: ${member.caution}`);
+    if (member.caution) flags.push(`CAUTION: ${oneLine(member.caution)}`);
     const suffix = flags.length ? ` [${flags.join("; ")}]` : "";
-    return `  ${name} — ${member.summary}${suffix}`;
+    return `  ${name} — ${oneLine(member.summary)}${suffix}`;
 }
 
 interface MemberListOptions {
@@ -115,7 +122,7 @@ interface MemberList {
 }
 
 function groupTitle(key: string, groups: readonly IAiMemberGroup[] | undefined): string {
-    const title = groups?.find(group => group.key === key)?.title?.trim().replace(/:+$/, "").trim();
+    const title = oneLine(groups?.find(group => group.key === key)?.title ?? "").replace(/:+$/, "").trim();
     return title || key;
 }
 
@@ -192,7 +199,7 @@ export async function buildHint(
     relativeChildren = false,
     seen?: ReadonlySet<string>,
 ): Promise<IHint> {
-    const parts: string[] = [`${descriptor.kind} — ${descriptor.summary}`];
+    const parts: string[] = [headline(descriptor)];
     const restricted = descriptor.restricted?.();
     if (restricted) parts.push(`restricted: ${restricted}`);
     const children = await descriptor.children?.() ?? [];
@@ -232,14 +239,14 @@ export async function buildErrorHint(
         return {
             kind: descriptor.kind,
             text: [
-                `${descriptor.kind} — ${descriptor.summary}`,
+                headline(descriptor),
                 childrenText,
             ].filter(Boolean).join("\n"),
         };
     }
     return {
         kind: descriptor.kind,
-        text: `${descriptor.kind} — ${descriptor.summary}\nDetails: call with path "${path ? `${path}.$help` : "$help"}".`,
+        text: `${headline(descriptor)}\nDetails: call with path "${path ? `${path}.$help` : "$help"}".`,
     };
 }
 
@@ -267,6 +274,10 @@ export interface IAiDescription {
     readonly members: readonly IAiMember[];
     /** Every live child: `$describe` is never capped by `childrenLimit`. */
     readonly children: readonly IAiDescriptionChild[];
+    /** How many children there are, when a remote model has more than one answer carries. */
+    readonly childrenTotal?: number;
+    /** `IAiVisionDescriptor.origin`. */
+    readonly origin?: string;
     /** Titles of the shared member groups, when the descriptor declares them. */
     readonly groups?: readonly IAiMemberGroup[];
     /** The descriptor's compact first-step map, when it declares one. */
@@ -291,6 +302,8 @@ export async function buildDescription(path: string, descriptor: IAiVisionDescri
         summary: descriptor.summary,
         members: visibleMembers(descriptor.members),
         children: children.map(child => ({ ...child, path: joinChildPath(path, child.segment) })),
+        ...(childrenTotal(children) > children.length ? { childrenTotal: childrenTotal(children) } : {}),
+        ...(descriptor.origin ? { origin: descriptor.origin } : {}),
         ...(descriptor.groups?.length ? { groups: descriptor.groups } : {}),
         ...(descriptor.overview ? { overview: descriptor.overview } : {}),
         ...(help ? { help: help.trim() } : {}),
@@ -304,7 +317,7 @@ export async function buildDescription(path: string, descriptor: IAiVisionDescri
  * group is printed in full (an explicit request); live children follow the descriptor's cap.
  */
 export async function buildHelp(path: string, descriptor: IAiVisionDescriptor): Promise<string> {
-    const parts: string[] = [`${descriptor.kind} — ${descriptor.summary}`];
+    const parts: string[] = [headline(descriptor)];
     if (descriptor.overview) parts.push(descriptor.overview);
     const help = typeof descriptor.help === "function" ? descriptor.help() : descriptor.help;
     if (help) parts.push(help.trim());

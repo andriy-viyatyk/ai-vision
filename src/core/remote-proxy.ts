@@ -1,12 +1,8 @@
-import type {
-    IAiMember,
-    IAiMemberGroup,
-    IAiElementDeclaration,
-    IAiVisible,
-    IAiVisionDescriptor,
-} from "./types.js";
-import type { IAiChild } from "./types.js";
-import { assertRemoteName, IDENTIFIER } from "./node-access.js";
+import type { IAiChild, IAiMember, IAiVisible, IAiVisionDescriptor } from "./types.js";
+import { assertRemoteName } from "./node-access.js";
+import { registerRemoteReader, RemoteAnswer, setChildrenTotal } from "./remote-data.js";
+import type { DataKey, ICutFlags, IRemoteAsk } from "./remote-data.js";
+import { parseChildren, parseRemoteResponse, parseRemoteShape } from "./remote-intake.js";
 import type {
     IAiMemberShape,
     IAiNodeShape,
@@ -14,10 +10,16 @@ import type {
     IAiRemoteResponse,
     IAiVisionShape,
 } from "./remote-types.js";
+import { DEFAULT_MAX_LENGTH, liftMoreItems } from "./result-shaper.js";
 
 export interface IRemoteProxyOptions {
     readonly restricted?: () => string | undefined;
+    /** Appended to the `$help` of every node of the model. */
     readonly originNote?: string;
+    /** Who wrote the model, e.g. `page` or `board`: every node's first line then ends in
+     *  `[written by the page]` (`IAiVisionDescriptor.origin`). Default `remote` when there is an
+     *  `originNote`; without both, nothing is marked. */
+    readonly origin?: string;
     readonly onWarning?: (message: string) => void;
     readonly onError?: (error: unknown) => void;
     /** Called before every remote request. Resolve `true` or `undefined` to proceed; `false` to
@@ -28,66 +30,74 @@ export interface IRemoteProxyOptions {
 
 type RemoteSender = (request: IAiRemoteRequest) => Promise<IAiRemoteResponse>;
 type RemoteNode = IAiVisible & { readonly __aiVisionPath?: string };
+type SuccessResponse = Extract<IAiRemoteResponse, { ok: true }>;
 
-/** Names a remote model cannot declare: terminal path segments, which a member of its own would
- *  shadow, and the prototype of the proxy object. */
-const RESERVED_MEMBER_NAMES = new Set(["$help", "$describe", "__proto__"]);
+/** Lists the host has to see whole ask for at least this many characters. A remote before 1.7 cuts
+ *  its children like any other value. */
+const CHILDREN_MAX_LENGTH = 500_000;
 
 export const STALE_REMOTE_SHAPE_MESSAGE = "The remote model's shape changed since this reference was built; read its path again to pick up the new one.";
 
+/**
+ * The host's side of a remote model: a node tree built from the shape, whose values are requests.
+ * The shape and every answer go through `remote-intake.ts`. Throws when `shape` is not a usable one.
+ *
+ * What a request does is always in its `action` and `path`: one member, by its full path from the
+ * root. Steps inside a member's value travel apart, in `into`, and can only read. So a host that
+ * decides by action and path sees every member that is read, written or called.
+ */
 export function createRemoteProxy(
     shape: IAiVisionShape,
     send: RemoteSender,
     options: IRemoteProxyOptions = {},
 ): IAiVisible {
     const onWarning = options.onWarning ?? ((message: string) => console.warn(message));
-    return buildNode(shape.root, "", undefined);
+    const origin = options.origin ?? (options.originNote ? "remote" : undefined);
+    const problems: string[] = [];
+    const parsed = parseRemoteShape(shape, message => problems.push(message));
+    if (!parsed) throw new Error(`This remote model cannot be used. ${problems.join(" ")}`);
+    problems.forEach(onWarning);
+    return buildNode(parsed.root, "", undefined, undefined);
 
     function buildNode(
         nodeShape: IAiNodeShape,
         path: string,
         memberIndexable: boolean | undefined,
-        declaredTimeoutMs: number | undefined = undefined,
+        declaredTimeoutMs: number | undefined,
     ): IAiVisible {
-        const members = sanitizeMembers(nodeShape.members, onWarning);
-        const elements = sanitizeElements(nodeShape.elements, onWarning);
-        const descriptorMembers: IAiMember[] = members.map(member => ({
-            name: member.name,
-            kind: member.kind,
-            summary: member.summary,
-            ...(member.signature !== undefined ? { signature: member.signature } : {}),
-            ...(member.caution !== undefined ? { caution: member.caution } : {}),
-            ...(member.writable !== undefined ? { writable: member.writable } : {}),
-            ...(member.hidden === true ? { hidden: true } : {}),
-            ...(member.node !== undefined ? { node: true } : {}),
-            ...(typeof member.help === "string" && member.help ? { help: member.help } : {}),
-            ...(typeof member.group === "string" && member.group ? { group: member.group } : {}),
-        }));
-        const groups = sanitizeGroups(nodeShape.groups);
-        const childrenLimit = nodeShape.childrenLimit === null
-            ? Infinity
-            : typeof nodeShape.childrenLimit === "number" && nodeShape.childrenLimit >= 0 ? nodeShape.childrenLimit : undefined;
+        const { members } = nodeShape;
+        const childrenLimit = nodeShape.childrenLimit === null ? Infinity : nodeShape.childrenLimit;
+        const help = [nodeShape.help, options.originNote].filter(Boolean).join("\n\n");
+
+        const provide = (name: string, ask?: IRemoteAsk): { value: unknown } | undefined =>
+            provideMember(name, path, nodeShape, ask);
+        const index = (key: DataKey, ask?: IRemoteAsk): unknown =>
+            buildIndexed(nodeShape, path, key, declaredTimeoutMs, ask);
+        const summarize = (ask?: IRemoteAsk): Promise<unknown> =>
+            read({ action: "ai:get", path, ...timeout(declaredTimeoutMs) }, ask);
 
         const descriptor: IAiVisionDescriptor = {
             kind: nodeShape.kind,
             summary: nodeShape.summary,
-            members: descriptorMembers,
-            ...(groups.length ? { groups } : {}),
+            ...(origin ? { origin } : {}),
+            members: members.map(describeMember),
+            ...(nodeShape.groups ? { groups: nodeShape.groups } : {}),
             ...(childrenLimit !== undefined ? { childrenLimit } : {}),
-            ...(typeof nodeShape.childrenMore === "string" && nodeShape.childrenMore ? { childrenMore: nodeShape.childrenMore } : {}),
+            ...(nodeShape.childrenMore !== undefined ? { childrenMore: nodeShape.childrenMore } : {}),
             ...(nodeShape.overview !== undefined ? { overview: nodeShape.overview } : {}),
-            ...(nodeShape.elements !== undefined ? { elements } : {}),
-            ...(nodeShape.help !== undefined ? {
-                help: options.originNote
-                    ? `${nodeShape.help}\n\n${options.originNote}`
-                    : nodeShape.help,
-            } : options.originNote ? { help: options.originNote } : {}),
+            ...(nodeShape.elements ? { elements: nodeShape.elements } : {}),
+            ...(help ? { help } : {}),
             ...(nodeShape.hasChildren ? { children: () => requestChildren(path) } : {}),
             ...(options.restricted ? { restricted: options.restricted } : {}),
-            ...(nodeShape.indexable || memberIndexable ? { index: key => buildIndexed(nodeShape, path, key, declaredTimeoutMs) } : {}),
-            summarize: () => requestValue(path, declaredTimeoutMs),
-            provide: name => provide(name, path, members, nodeShape),
+            ...(nodeShape.indexable || memberIndexable ? { index: (key: DataKey) => index(key) } : {}),
+            summarize: () => summarize(),
+            provide: name => provide(name),
         };
+        registerRemoteReader(descriptor, {
+            provide,
+            index,
+            summarize: ask => summarize(ask) as Promise<RemoteAnswer>,
+        });
 
         const proxy: RemoteNode = { aiVision: descriptor, __aiVisionPath: path };
         for (const member of members) {
@@ -96,11 +106,11 @@ export function createRemoteProxy(
                 configurable: true,
                 enumerable: false,
                 set: (value: unknown) => {
-                    void sendRequest({
+                    void request({
                         action: "ai:set",
                         path: appendMember(path, member.name),
                         value,
-                        ...(member.timeoutMs !== undefined ? { timeoutMs: member.timeoutMs } : {}),
+                        ...timeout(member.timeoutMs),
                     }).catch(error => options.onError?.(error));
                 },
             });
@@ -108,199 +118,157 @@ export function createRemoteProxy(
         return proxy;
     }
 
-    function provide(
+    function provideMember(
         name: string,
         path: string,
-        members: readonly IAiMemberShape[],
         nodeShape: IAiNodeShape,
+        ask: IRemoteAsk | undefined,
     ): { value: unknown } | undefined {
-        const member = members.find(item => item.name === name);
+        const memberPath = appendMember(path, name);
+        const member = nodeShape.members.find(item => item.name === name);
         if (!member) {
             if (!nodeShape.hasChildren) return undefined;
             assertRemoteName(name);
-            return {
-                value: sendRequest({
-                    action: "ai:get",
-                    path: appendMember(path, name),
-                }),
-            };
+            return { value: read({ action: "ai:get", path: memberPath }, ask) };
         }
 
-        if (name === "elements") {
-            return {
-                value: sendRequest({
-                    action: "ai:elements",
-                    path,
-                    ...(member.timeoutMs !== undefined ? { timeoutMs: member.timeoutMs } : {}),
-                }),
-            };
+        const timeoutMs = timeout(member.timeoutMs);
+        // `elements` and `highlight` are screen controls only on a node that declares elements. On
+        // any other node they are the app's own members.
+        if (nodeShape.elements && name === "elements" && member.kind === "property") {
+            return { value: read({ action: "ai:elements", path, ...timeoutMs }, ask) };
         }
-        if (name === "highlight" && member.kind === "method") {
+        if (nodeShape.elements && name === "highlight" && member.kind === "method") {
             return {
-                value: (elementName: string, message?: string): Promise<unknown> =>
-                    sendRequest({
-                        action: "ai:highlight",
-                        path,
-                        name: elementName,
-                        ...(message !== undefined ? { message } : {}),
-                        ...(member.timeoutMs !== undefined ? { timeoutMs: member.timeoutMs } : {}),
-                    }),
+                value: (elementName: string, message?: string): Promise<unknown> => read({
+                    action: "ai:highlight",
+                    path,
+                    name: elementName,
+                    ...(message !== undefined ? { message } : {}),
+                    ...timeoutMs,
+                }, ask),
             };
         }
         if (member.node) {
-            return {
-                value: buildNode(
-                    member.node,
-                    appendMember(path, name),
-                    member.indexable,
-                    member.timeoutMs,
-                ),
-            };
+            return { value: buildNode(member.node, memberPath, member.indexable, member.timeoutMs) };
         }
         if (member.indexable) {
-            return {
-                value: buildNode(
-                    {
-                        kind: "RemoteCollection",
-                        summary: member.summary,
-                        members: [],
-                        indexable: true,
-                        ...(member.item !== undefined ? { item: member.item } : {}),
-                    },
-                    appendMember(path, name),
-                    true,
-                    member.timeoutMs,
-                ),
+            const collection: IAiNodeShape = {
+                kind: "RemoteCollection",
+                summary: member.summary,
+                members: [],
+                indexable: true,
+                ...(member.item ? { item: member.item } : {}),
             };
+            return { value: buildNode(collection, memberPath, true, member.timeoutMs) };
         }
         if (member.kind === "method") {
-            return {
-                value: (...args: unknown[]) => sendRequest({
-                    action: "ai:invoke",
-                    path: appendMember(path, name),
-                    args,
-                    ...(member.timeoutMs !== undefined ? { timeoutMs: member.timeoutMs } : {}),
-                }),
-            };
+            return { value: (...args: unknown[]) => read({ action: "ai:invoke", path: memberPath, args, ...timeoutMs }, ask) };
         }
-        return {
-            value: sendRequest({
-                action: "ai:get",
-                path: appendMember(path, name),
-                ...(member.timeoutMs !== undefined ? { timeoutMs: member.timeoutMs } : {}),
-            }),
-        };
+        return { value: read({ action: "ai:get", path: memberPath, ...timeoutMs }, ask) };
     }
 
     function buildIndexed(
         nodeShape: IAiNodeShape,
         path: string,
-        key: string | number,
+        key: DataKey,
         declaredTimeoutMs: number | undefined,
-    ): IAiVisible | Promise<unknown> {
+        ask: IRemoteAsk | undefined,
+    ): unknown {
         assertRemoteName(key);
+        // A path cannot start with brackets, so no remote could answer it.
+        if (!path) throw new Error(`No item ${JSON.stringify(key)}: the root of a remote model has no items.`);
         const itemPath = appendIndex(path, key);
-        if (!nodeShape.item) {
-            return sendRequest({
-                action: "ai:get",
-                path: itemPath,
-                ...(declaredTimeoutMs !== undefined ? { timeoutMs: declaredTimeoutMs } : {}),
-            });
-        }
-        return buildNode(nodeShape.item, itemPath, undefined, declaredTimeoutMs);
+        if (nodeShape.item) return buildNode(nodeShape.item, itemPath, undefined, declaredTimeoutMs);
+        return read({ action: "ai:get", path: itemPath, ...timeout(declaredTimeoutMs) }, ask);
     }
 
-    function requestChildren(path: string): Promise<readonly IAiChild[]> {
-        return sendRequest({ action: "ai:children", path }).then(result => {
-            if (!Array.isArray(result)) {
-                onWarning(`Remote children for "${path || "(root)"}" were not an array; ignored.`);
-                return [];
-            }
-            return result as readonly IAiChild[];
+    // ── Requests ────────────────────────────────────────────────────────────────────────────────
+
+    /** One value. The walk passes `ask` and gets a `RemoteAnswer`; without it the plain value. */
+    async function read(base: IAiRemoteRequest, ask: IRemoteAsk | undefined): Promise<unknown> {
+        if (!ask) return (await request(base)).result;
+
+        // A host may put the answer to `ai:elements` together from several views, so it stays a
+        // whole list; the walk continues in it.
+        const followable = base.action === "ai:get" || base.action === "ai:invoke";
+        const into = followable ? ask.into : [];
+        const maxLength = wireLength(followable ? ask.maxLength : Math.max(ask.maxLength, DEFAULT_MAX_LENGTH));
+        const response = await request({
+            ...base,
+            ...(into.length ? { into } : {}),
+            ...(maxLength !== undefined ? { maxLength } : {}),
         });
+        const followed = Math.min(response.into ?? 0, into.length);
+        const lifted = liftMoreItems(response.result);
+        // `ai:get` may run again. Its keys then go into the path itself, which every remote answers,
+        // so each of them is checked: the remote, not this host, walks them.
+        const reread = base.action !== "ai:get" ? undefined : (keys: readonly DataKey[]) => {
+            for (const key of keys) assertRemoteName(key);
+            const path = [...into.slice(0, followed), ...keys].reduce<string>(appendDataKey, base.path);
+            return read({ ...base, path }, { into: [], maxLength: ask.maxLength }) as Promise<RemoteAnswer>;
+        };
+        return new RemoteAnswer(lifted.value, followed, { ...lifted.flags, ...flagsOf(response) }, reread);
     }
 
-    function requestValue(path: string, timeoutMs: number | undefined): Promise<unknown> {
-        return sendRequest({
-            action: "ai:get",
-            path,
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
+    async function requestChildren(path: string): Promise<readonly IAiChild[]> {
+        const response = await request({ action: "ai:children", path, maxLength: CHILDREN_MAX_LENGTH });
+        const lifted = liftMoreItems(response.result);
+        const { children, rest } = parseChildren(lifted.value, message =>
+            onWarning(`Remote children of "${path || "(root)"}": ${message}`));
+        const sent = Array.isArray(lifted.value) ? lifted.value.length : 0;
+        const total = response.total ?? lifted.flags.total ?? sent;
+        setChildrenTotal(children, children.length + rest + Math.max(0, total - sent));
+        return children;
     }
 
-    async function sendRequest(request: IAiRemoteRequest): Promise<unknown> {
+    async function request(message: IAiRemoteRequest): Promise<SuccessResponse> {
         const validation = await options.revalidate?.();
         if (validation === false) throw new Error(STALE_REMOTE_SHAPE_MESSAGE);
         if (typeof validation === "string" && validation) throw new Error(validation);
-        const response = await send(request);
-        if (!response.ok) {
-            throw typeof response.code === "string" && response.code
-                ? Object.assign(new Error(response.error), { code: response.code })
-                : new Error(response.error);
-        }
-        return response.result;
-    }
-
-    function appendMember(path: string, name: string): string {
-        return path ? `${path}.${name}` : name;
-    }
-
-    function appendIndex(path: string, key: string | number): string {
-        return `${path}[${JSON.stringify(key)}]`;
+        const response = parseRemoteResponse(await send(message));
+        if (response.ok) return response;
+        throw response.code
+            ? Object.assign(new Error(response.error), { code: response.code })
+            : new Error(response.error);
     }
 }
 
-function sanitizeMembers(
-    members: readonly IAiMemberShape[],
-    onWarning: (message: string) => void,
-): IAiMemberShape[] {
-    const seen = new Set<string>();
-    const valid: IAiMemberShape[] = [];
-    for (const member of members ?? []) {
-        if (!member || typeof member.name !== "string" || !IDENTIFIER.test(member.name) || RESERVED_MEMBER_NAMES.has(member.name)) {
-            onWarning(`Ignoring invalid remote member name ${JSON.stringify(member?.name)}.`);
-            continue;
-        }
-        if (member.kind !== "property" && member.kind !== "method") {
-            onWarning(`Ignoring remote member "${member.name}" with invalid kind.`);
-            continue;
-        }
-        if (seen.has(member.name)) {
-            onWarning(`Ignoring duplicate remote member "${member.name}".`);
-            continue;
-        }
-        seen.add(member.name);
-        valid.push(member);
-    }
-    return valid;
+function describeMember(member: IAiMemberShape): IAiMember {
+    const { node, item: _item, indexable: _indexable, timeoutMs: _timeoutMs, ...fields } = member;
+    return { ...fields, ...(node ? { node: true } : {}) };
 }
 
-/** Group titles from a remote shape: well-formed `{ key, title }` entries only (older remotes send none). */
-function sanitizeGroups(groups: readonly IAiMemberGroup[] | undefined): IAiMemberGroup[] {
-    if (!Array.isArray(groups)) return [];
-    return groups
-        .filter(group => group && typeof group.key === "string" && group.key && typeof group.title === "string")
-        .map(group => ({ key: group.key, title: group.title }));
+function flagsOf(response: SuccessResponse): ICutFlags {
+    const { truncated, totalLength, shown, total } = response;
+    if (!truncated) return {};
+    return {
+        truncated,
+        ...(totalLength !== undefined ? { totalLength } : {}),
+        ...(shown !== undefined ? { shown } : {}),
+        ...(total !== undefined ? { total } : {}),
+    };
 }
 
-function sanitizeElements(
-    elements: readonly IAiElementDeclaration[] | undefined,
-    onWarning: (message: string) => void,
-): readonly IAiElementDeclaration[] {
-    const seen = new Set<string>();
-    const valid = [];
-    for (const element of elements ?? []) {
-        if (!element || typeof element.name !== "string" || !element.name
-            || element.name.includes('"') || element.name.includes("\\")) {
-            onWarning("Ignoring invalid remote element name " + JSON.stringify(element?.name) + ".");
-            continue;
-        }
-        if (seen.has(element.name)) {
-            onWarning("Ignoring duplicate remote element " + JSON.stringify(element.name) + ".");
-            continue;
-        }
-        seen.add(element.name);
-        valid.push(element);
-    }
-    return valid;
+function timeout(timeoutMs: number | undefined): { readonly timeoutMs?: number } {
+    return timeoutMs !== undefined ? { timeoutMs } : {};
+}
+
+/** JSON has no `Infinity`, and a remote reads the `null` it becomes as zero characters. */
+function wireLength(maxLength: number): number | undefined {
+    if (!(maxLength > 0)) return undefined;
+    return Math.min(Math.floor(maxLength) || 1, Number.MAX_SAFE_INTEGER);
+}
+
+function appendMember(path: string, name: string): string {
+    return path ? `${path}.${name}` : name;
+}
+
+function appendIndex(path: string, key: DataKey): string {
+    return `${path}[${JSON.stringify(key)}]`;
+}
+
+/** Brackets read an entry of plain data under any name; only `length` is not an entry. */
+function appendDataKey(path: string, key: DataKey): string {
+    return key === "length" ? appendMember(path, key) : appendIndex(path, key);
 }

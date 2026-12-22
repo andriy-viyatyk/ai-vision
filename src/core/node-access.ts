@@ -1,5 +1,7 @@
+import { childrenTotal, remoteReader } from "./remote-data.js";
+import type { IRemoteAsk } from "./remote-data.js";
 import { getAiVision } from "./types.js";
-import type { IAiVisionDescriptor } from "./types.js";
+import type { IAiChild, IAiVisionDescriptor } from "./types.js";
 import type { PathSegment } from "./path-parser.js";
 
 /**
@@ -34,8 +36,12 @@ export function isLanguageMember(target: object, name: string): boolean {
  * two lead out of the app's data on any object; `prototype` does so only on a function, and is a
  * plausible item id.
  */
+export function isRemoteName(name: string | number): boolean {
+    return name !== "__proto__" && name !== "constructor";
+}
+
 export function assertRemoteName(name: string | number): void {
-    if (name === "__proto__" || name === "constructor") throw languageNameError(name);
+    if (!isRemoteName(name)) throw languageNameError(String(name));
 }
 
 /** Throws unless a path may read, write or call `name` on `target`. */
@@ -71,17 +77,35 @@ function isObject(value: unknown): value is object {
 
 // ── Reading one step ────────────────────────────────────────────────────────────────────────────
 
-/** The value of a member: from `provide()` when the descriptor supplies it, else from the object. */
-export function readMember(target: unknown, descriptor: IAiVisionDescriptor | undefined, name: string): unknown {
-    const provided = descriptor?.provide?.(name);
+/**
+ * The value of a member: from `provide()` when the descriptor supplies it, else from the object.
+ * @param ask on the node of a remote model: what to request. The value, or what a method returns,
+ *   is then a promise of a `RemoteAnswer`.
+ */
+export function readMember(
+    target: unknown,
+    descriptor: IAiVisionDescriptor | undefined,
+    name: string,
+    ask?: IRemoteAsk,
+): unknown {
+    const remote = ask && remoteReader(descriptor);
+    const provided = remote ? remote.provide(name, ask) : descriptor?.provide?.(name);
     return provided ? provided.value : readProperty(target, name);
 }
 
 /**
  * The item `[key]` of a node, `undefined` when there is none. An `index()` hook may return a
  * promise, which is passed on. Ask `memberInBrackets` first: the key may be a member name.
+ * @param ask as in `readMember`.
  */
-export function readItem(target: unknown, descriptor: IAiVisionDescriptor | undefined, key: string | number): unknown {
+export function readItem(
+    target: unknown,
+    descriptor: IAiVisionDescriptor | undefined,
+    key: string | number,
+    ask?: IRemoteAsk,
+): unknown {
+    const remote = ask && remoteReader(descriptor);
+    if (remote) return remote.index(key, ask);
     if (descriptor?.index) return indexedItem(descriptor.index(key), key);
     if (Array.isArray(target)) return typeof key === "number" ? target[key] : undefined;
     return typeof target === "object" ? readProperty(target, String(key)) : undefined;
@@ -125,17 +149,22 @@ export async function memberInBrackets(
     const name = String(key);
     if (descriptor.members.some(member => member.name === name)) return name;
     const children = await descriptor.children?.() ?? [];
-    return children.some(child => child.segment === `[${JSON.stringify(key)}]`) ? undefined : name;
+    return isListed(children, segment => segment === `[${JSON.stringify(key)}]`) ? undefined : name;
 }
 
 /** `children()` may list `.grouped` or `.editor`: those names are valid even if not in `members`. */
 export async function isLiveChildMember(descriptor: IAiVisionDescriptor, name: string): Promise<boolean> {
     const children = await descriptor.children?.() ?? [];
-    return children.some(child => child.segment === `.${name}` || child.segment.startsWith(`.${name}(`));
+    return isListed(children, segment => segment === `.${name}` || segment.startsWith(`.${name}(`));
+}
+
+/** A list that a remote sent only in part proves nothing about the rest; the remote will answer. */
+function isListed(children: readonly IAiChild[], matches: (segment: string) => boolean): boolean {
+    return children.some(child => matches(child.segment)) || childrenTotal(children) > children.length;
 }
 
 /** The segment that writes a member name in a path: after a dot when it can be, else in brackets. */
-export function memberSegment(name: string): PathSegment {
+export function memberSegment(name: string): Extract<PathSegment, { type: "member" | "index" }> {
     return IDENTIFIER.test(name) ? { type: "member", name } : { type: "index", key: name };
 }
 

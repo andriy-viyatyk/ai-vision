@@ -13,10 +13,10 @@ inside Persephone use the `remote` and `dom` entry points to publish their own m
 
 | Path | What |
 |---|---|
-| `src/core/` | Package root export (`ai-vision`): path parser, resolver (`resolveCall`), result shaping (`maxLength`, image records), hints, `helpSearch`, argument validation, events, remote proxy and types |
+| `src/core/` | Package root export (`ai-vision`): path parser, resolver (`resolveCall`), result shaping (`maxLength`, image records), hints, `helpSearch`, argument validation, events, remote proxy, remote intake (what a host accepts from a remote) and types. `version.generated.ts` is **generated** from `package.json` |
 | `src/dom/` | `ai-vision/dom`: UI elements and highlight. `highlight-source.generated.ts` is **generated** by `scripts/generate-highlight-source.mjs` from `ui-highlight.js` — edit the source, not the generated file |
 | `src/remote/` | `ai-vision/remote`: `expose()` — publish a model from another context (board iframe, web page) |
-| `scripts/` | Build helpers: highlight-source generation, asset copy, clean |
+| `scripts/` | Build helpers: version and highlight-source generation, asset copy, clean |
 | `examples/demo-page/` | A standalone demo page |
 | `doc/` | Task tracking: [doc/active-work.md](doc/active-work.md) and `doc/tasks/` (see below). Not published to npm |
 | `.github/workflows/release.yml` | Publishes to npm on a version tag (see below) |
@@ -43,7 +43,7 @@ Planned and in-progress work lives in [doc/active-work.md](doc/active-work.md).
 ## Commands
 
 ```sh
-npm run build    # generate highlight source + tsc + copy assets → dist/
+npm run build    # generate version and highlight source + tsc + copy assets → dist/
 npm run clean
 ```
 
@@ -60,7 +60,7 @@ attestation, then creates the GitHub release. No `npm login` is needed, and a ma
 
 1. Commit the change. Update [CHANGELOG.md](CHANGELOG.md) (new `## x.y.z` section at the top) and
    [README.md](README.md) if behavior or API changed.
-2. `npm version patch|minor|major` — bumps `package.json`, commits `x.y.z`, tags `vx.y.z`.
+2. `npm version patch|minor|major` — bumps `package.json`, regenerates `AI_VISION_VERSION`, commits `x.y.z`, tags `vx.y.z`.
    Semver: patch for fixes, minor for new behavior or API (e.g. a ranking change), major for
    breaking changes.
 3. `git push origin main --follow-tags` — the tag triggers `release.yml`, which checks that the tag

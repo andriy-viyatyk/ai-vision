@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.7.0
+
+Complete answers from a remote model. Hosts and remotes of different versions keep working together within schema major 1;
+what needs the new version on both sides is named below.
+
+- **`maxLength` reaches the remote, and cut values say so.** A value from a remote is no longer cut at 20,000 characters without a
+  sign: `truncated`, `totalLength`, `shown` and `total` are in the envelope. A list of more than 500 items from a remote has them
+  too, in place of a marker entry at its end.
+- **A path into remote data is answered by the remote**, not from the shortened copy the host got: `rows[2500]`, `doc.title` next to a long
+  `doc.body`, `rows.length`, `find("x").items[900]`. The keys travel in the new optional request field `into`, apart from `path`, so a
+  host that classifies requests by `action` and `path` sees the same as before. With an older remote the host asks a second time
+  for a value that was cut off; for a cut method result it answers with an error instead of `null`.
+- Assigning into plain data from a remote (`settings.theme` where `settings` is not a node) is an error. It changed only the
+  host's copy and answered `ok`.
+- **Remote children lists are complete** up to 2,000 entries, with the real total after that (`childrenTotal` in `$describe`). A malformed
+  entry is dropped with a warning; it made every read of the node fail.
+- **Checks for what a remote sends**, used by `createRemoteProxy` and exported: `parseRemoteShape`, `parseRemoteResponse`,
+  `parseHostSignal`, with the limits in `REMOTE_LIMITS`. `createRemoteProxy` throws for something that is not a shape of schema major 1. Remote
+  members named `aiVision` or `__aiVisionPath` are ignored.
+- **Data stays data.** An `aiVision` key in a remote's answer does not make it a node. Everywhere, a descriptor needs a `members` array.
+- Line breaks in one-line texts (summaries, signatures, cautions, titles, child entries, events) become spaces, so a text cannot
+  print lines of its own in a hint or an event list.
+- `origin` on a descriptor and in the options of `createRemoteProxy`: every node of the model says `[written by the page]` in its first
+  line and in search results. With an `originNote` and no `origin` it is `[written by the remote]`.
+- Members named `elements` or `highlight` of a remote node that declares no screen elements are ordinary members. They failed before.
+- `EventLog`: a cursor or `since(seq)` above `lastSeq`, as a restarted log gets it, returns every entry (`dropped: true` from `unseen`
+  and `format`). Nothing was delivered until the new log had passed the old number.
+- `expose()`: a published model that replaces another one counts its `version` on and disposes the old one, and every published model
+  sends a `shape` signal right after `expose()`. Calling `refresh()` once after a late `expose()` is no longer needed.
+- `AI_VISION_VERSION` is generated from `package.json`.
+- A failing remote read under a path like `title()` (a property written as a call) no longer leaves an unhandled rejection.
+
 ## 1.6.2
 
 Fixes only; every declared member keeps working under the paths that worked before.

@@ -6,6 +6,7 @@ Tasks for the ai-vision library. Each task is a folder `tasks/AV-NNN-short-name/
 ## Active
 
 - [ ] [AV-004: Small fixes for 1.6.2: declared names, safe envelopes, clear arguments](tasks/AV-004-stop-gaps-1-6-2/README.md)
+- [ ] [AV-005: Complete answers from a remote model](tasks/AV-005-complete-remote-answers/README.md)
 
 ## Planned
 

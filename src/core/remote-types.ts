@@ -17,11 +17,16 @@ export interface IAiNodeShape {
     readonly childrenLimit?: number | null;
     /** `IAiVisionDescriptor.childrenMore`. Added in 1.6. */
     readonly childrenMore?: string;
-    readonly elements?: readonly IAiElementDeclaration[];
+    readonly elements?: readonly IAiElementShape[];
     readonly indexable?: boolean;
     readonly hasChildren?: boolean;
     /** Shape of one indexed item, when this node is indexable and the item is a described node. */
     readonly item?: IAiNodeShape;
+}
+
+export interface IAiElementShape extends IAiElementDeclaration {
+    /** The view of the remote that shows the element, for a host whose remotes have several. */
+    readonly view?: string;
 }
 
 export interface IAiMemberShape extends Pick<IAiMember, "name" | "kind" | "summary" | "signature" | "caution" | "writable" | "hidden" | "help" | "group"> {
@@ -42,7 +47,14 @@ export type AiRemoteAction =
 
 export interface IAiRemoteRequest {
     readonly action: AiRemoteAction;
+    /** The member the request is about. Every member a request reads, writes or calls is named here. */
     readonly path: string;
+    /**
+     * `ai:get` and `ai:invoke`: keys to follow inside the value that `path` gives, e.g. `[2500, "title"]`.
+     * They only read what a read of that value shows. Added in 1.7; an older remote ignores them and
+     * answers with the whole value.
+     */
+    readonly into?: readonly (string | number)[];
     readonly args?: readonly unknown[];
     readonly value?: unknown;
     readonly maxLength?: number;
@@ -56,6 +68,12 @@ export type IAiRemoteResponse =
     | {
         readonly ok: true;
         readonly result?: unknown;
+        /**
+         * How many keys of the request's `into` were followed; `result` is what is there. Fewer than
+         * asked: the next key does not exist, and `result` is an empty stand-in. Absent: `into` was
+         * not looked at, and `result` is the whole value of `path`.
+         */
+        readonly into?: number;
         readonly truncated?: boolean;
         readonly totalLength?: number;
         readonly shown?: number;

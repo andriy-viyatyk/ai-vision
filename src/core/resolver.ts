@@ -1,8 +1,12 @@
 import { buildDescription, buildErrorHint, buildHelp, buildHint, buildMemberHelp, IHint } from "./hint.js";
 import { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
-import { assertAppName, callAdvice, isLiveChildMember, memberInBrackets, memberSegment, readItem, readMember } from "./node-access.js";
+import { assertAppName, callAdvice, isLiveChildMember, isRemoteName, memberInBrackets, memberSegment, readItem, readMember } from "./node-access.js";
 import { formatPath, parsePath, PathSegment, PathSyntaxError } from "./path-parser.js";
-import { DEFAULT_MAX_LENGTH, shapeResult } from "./result-shaper.js";
+import { describeCut, RemoteAnswer, remoteReader } from "./remote-data.js";
+import type { DataKey, IRemoteAsk } from "./remote-data.js";
+import { DEFAULT_MAX_LENGTH, isCutInside, shapeRemoteAnswer, shapeResult } from "./result-shaper.js";
+import type { IShapedResult } from "./result-shaper.js";
+import { oneLine } from "./text.js";
 import { getAiVision, IAiMember, IAiVisionDescriptor } from "./types.js";
 import { noArgumentsWarning } from "./argument-validation.js";
 import { errCode, errMessage } from "./errors.js";
@@ -22,6 +26,8 @@ import type { IAiEventsBlock } from "./events.js";
  *   Nodes without a descriptor (plain data) allow plain property access. What a name may reach at
  *   all, and when a name in brackets is a member name, is decided in `node-access.ts`.
  * - A name in brackets is only read: it never calls a method and never assigns.
+ * - A node of a remote model is asked for exactly what the path names: the keys that follow a member
+ *   travel with its request, because the value that comes back is shaped for reading and may be cut.
  * - Only the member the agent named is touched. Discovery uses `members`/`children()` only.
  * - The caller always gets an envelope, also when code of the app throws outside a member: before
  *   the result exists that is an `error`; afterwards it is a `warning` next to the result.
@@ -136,6 +142,9 @@ async function walkPath(
     let endsInCall = false;
     /** The declared member the last walked segment named (not called), for `<member>.$help`. */
     let lastMember: IAiMember | undefined;
+    /** Set while `current` is a value a remote sent, or a part of one. */
+    let place: RemotePlace | undefined;
+    const warnings: string[] = [];
 
     for (let i = 0; i < segments.length; i++) {
         const segment = segments[i];
@@ -150,7 +159,7 @@ async function walkPath(
                 : undefined;
             if (!descriptor) {
                 if (memberHelp) return { path, result: memberHelp };
-                return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to explain. Its value is shown instead.`, ...shapeResult(current, maxLength) };
+                return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to explain. Its value is shown instead.`, ...shapeAt(current, place, maxLength) };
             }
             const nodeHelp = await buildHelp(formatPath(walked), descriptor);
             return { path, result: memberHelp ? `${memberHelp}\n\n${nodeHelp}` : nodeHelp };
@@ -161,7 +170,7 @@ async function walkPath(
         // carries `restricted` so a consumer can render the node without probing it.
         if (segment.type === "describe") {
             if (!descriptor) {
-                return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to describe. Its value is shown instead.`, ...shapeResult(current, maxLength) };
+                return { path, error: `"${formatPath(walked) || "(root)"}" has no AiVision descriptor; nothing to describe. Its value is shown instead.`, ...shapeAt(current, place, maxLength) };
             }
             return { path, result: await buildDescription(formatPath(walked), descriptor) };
         }
@@ -174,17 +183,20 @@ async function walkPath(
 
         let invokedCall = false;
         let nextMember: IAiMember | undefined;
-        let step: PathSegment = segment;
+        let step: Step = segment;
+        let reached: unknown;
+        const ask = remoteReader(descriptor) ? askFor(segments, i, hasValue, maxLength) : undefined;
         try {
             const bracketName = segment.type === "index"
                 ? await memberInBrackets(current, descriptor, segment.key)
                 : undefined;
             if (segment.type === "index" && bracketName === undefined) {
-                const next = readItem(current, descriptor, segment.key);
+                let next = readItem(current, descriptor, segment.key, ask);
+                if (next === undefined) next = await rereadMissing(place, current, segment.key);
                 if (next === undefined) {
                     return await errorAt(path, walked, current, seenKinds, hintMode, `No item ${JSON.stringify(segment.key)} in "${formatPath(walked) || "(root)"}".`, {}, walkedContainsCall);
                 }
-                current = await next;
+                reached = await next;
             } else {
                 const name = segment.type === "index" ? bracketName! : segment.name; // the branch above took the items
                 step = segment.type === "index" ? memberSegment(name) : segment;
@@ -197,6 +209,9 @@ async function walkPath(
                 }
 
                 if (isLast && hasValue && segment.type === "member") {
+                    if (place) {
+                        return await errorAt(path, walked, current, seenKinds, hintMode, `"${name}" cannot be assigned: "${formatPath(walked)}" is data that the remote model sent, not a node of it.`, {}, walkedContainsCall);
+                    }
                     assertAppName(current, name);
                     if (descriptor && !member?.writable) {
                         return await errorAt(path, walked, current, seenKinds, hintMode, `"${name}" is not writable on ${descriptor.kind}.`, { forceMembers: true }, walkedContainsCall);
@@ -225,17 +240,25 @@ async function walkPath(
                 }
 
                 const target = current;
-                let value = readMember(target, descriptor, name);
+                let value = readMember(target, descriptor, name, ask);
+                if (segment.type === "member" && isMissing(value, target, name)) {
+                    value = await rereadMissing(place, target, name) ?? value;
+                }
                 if (isLast && request.args && member?.kind === "property") {
                     argumentWarning = noArgumentsWarning(name, request.args, name);
                 }
                 if (segment.type === "call") {
                     if (typeof value !== "function") {
+                        // A pending read has no reader any more, and its failure must not stop the process.
+                        void Promise.resolve(value).catch(() => undefined);
                         return await errorAt(path, walked, current, seenKinds, hintMode, `"${name}" is a property, not a method — drop the "()".`, { forceMembers: true }, walkedContainsCall);
                     }
                     const args = isLast && request.args ? request.args : segment.args;
                     value = (value as (...a: unknown[]) => unknown).apply(target, args);
                     invokedCall = true;
+                    if (place && isCutAt(place, target)) {
+                        warnings.push(`"${name}" ran on a cut copy: the remote sent ${describeCut(place.answer.flags)} of "${formatPath(walked)}". Raise "maxLength" for all of it.`);
+                    }
                 } else if (typeof value === "function" && member?.kind === "method") {
                     if (isLast && request.args && bracketName !== undefined) {
                         // Hosts classify a call by its path, and a path that ends in brackets is a read.
@@ -268,7 +291,7 @@ async function walkPath(
                         };
                     }
                 }
-                current = await value;
+                reached = await value;
                 nextMember = segment.type !== "call" && !invokedCall ? member : undefined;
             }
         } catch (error) {
@@ -278,12 +301,25 @@ async function walkPath(
         lastMember = nextMember;
         endsInCall = invokedCall;
         walked.push(step);
+        if (reached instanceof RemoteAnswer) {
+            current = reached.value;
+            place = { answer: reached, inside: [] };
+            const { followed } = reached;
+            if (followed > 0) {
+                walked.push(...segments.slice(i + 1, i + 1 + followed));
+                lastMember = undefined;
+                i += followed;
+            }
+        } else {
+            current = reached;
+            place = place && !invokedCall ? { answer: place.answer, inside: [...place.inside, keyOf(step)] } : undefined;
+        }
     }
 
-    let shaped: ReturnType<typeof shapeResult> | undefined;
+    let shaped: IShapedResult | undefined;
     let shapingError: unknown;
     try {
-        shaped = await shapeResolvedResult(current, maxLength);
+        shaped = await shapeResolvedResult(current, place, maxLength);
     } catch (error) {
         shapingError = error;
     }
@@ -296,7 +332,7 @@ async function walkPath(
         resultWarning = `The call ran, but its result could not be read: ${errMessage(shapingError)}`;
         shaped = { result: { kind: hint?.kind ?? "unreadable", note: resultWarning } };
     }
-    const warning = [argumentWarning, resultWarning, hintWarning].filter(Boolean).join("\n");
+    const warning = [argumentWarning, ...warnings, resultWarning, hintWarning].filter(Boolean).join("\n");
     return {
         path,
         ...shaped,
@@ -314,6 +350,60 @@ function sameArguments(inline: readonly unknown[], args: readonly unknown[]): bo
     } catch {
         return false; // a value JSON cannot hold was not written in the path
     }
+}
+
+// ── values of a remote model ────────────────────────────────────────────────────────────────────
+
+type Step = Exclude<PathSegment, { type: "help" | "describe" }>;
+
+interface RemotePlace {
+    readonly answer: RemoteAnswer;
+    /** The keys the walk followed on this side, below `answer.value`. */
+    readonly inside: readonly DataKey[];
+}
+
+/** What to request from a remote for the member at `position`: the size limit of this call, and the
+ *  keys after the member. They end where the path stops reading data: at a call, at `$help`, at the
+ *  name of an assignment, or at a name no remote is asked for. */
+function askFor(segments: readonly PathSegment[], position: number, hasValue: boolean, maxLength: number): IRemoteAsk {
+    const into: DataKey[] = [];
+    for (const segment of segments.slice(position + 1, hasValue ? -1 : undefined)) {
+        if (segment.type !== "member" && segment.type !== "index") break;
+        const key = keyOf(segment);
+        if (!isRemoteName(key)) break;
+        into.push(key);
+    }
+    return { into, maxLength };
+}
+
+function keyOf(step: Step): DataKey {
+    return step.type === "index" ? step.key : step.name;
+}
+
+/** True when `value`, at `place`, holds less than the remote's own value. The flags of an answer are
+ *  about its own entries; an entry that did arrive is complete, or carries a mark itself. */
+function isCutAt(place: RemotePlace, value: unknown): boolean {
+    return (place.inside.length === 0 && !!place.answer.flags.truncated) || isCutInside(value);
+}
+
+/** The length of a cut list is there, but it is the length of what arrived. */
+function isMissing(value: unknown, target: unknown, name: string): boolean {
+    return value === undefined || (name === "length" && Array.isArray(target));
+}
+
+/**
+ * Something missing in a cut answer may exist in the remote. A value is asked for again, with the
+ * whole path this time. `undefined` when the answer was complete: then it really is missing.
+ */
+async function rereadMissing(place: RemotePlace | undefined, parent: unknown, key: DataKey): Promise<RemoteAnswer | undefined> {
+    if (!place || !isCutAt(place, parent)) return undefined;
+    if (place.answer.reread) return place.answer.reread([...place.inside, key]);
+    throw new Error(`${JSON.stringify(key)} is not in the part of the answer that arrived: the remote sent ${describeCut(place.answer.flags)}. A larger "maxLength" returns more; a method on the path then runs again.`);
+}
+
+/** The value at the current step, with the remote's own flags when it is a whole answer. */
+function shapeAt(value: unknown, place: RemotePlace | undefined, maxLength: number): IShapedResult {
+    return place && place.inside.length === 0 ? shapeRemoteAnswer(place.answer, maxLength) : shapeResult(value, maxLength);
 }
 
 interface NodeHintOptions {
@@ -390,14 +480,17 @@ async function errorAt(
 /** The app's own suggestion for an unknown name; one that throws leaves the fuzzy match to answer. */
 function hostSuggestion(descriptor: IAiVisionDescriptor, name: string): string | undefined {
     try {
-        return descriptor.suggest?.(name)?.replace(/\s*[\r\n]+\s*/g, " ").trim() || undefined;
+        const suggestion = descriptor.suggest?.(name);
+        return suggestion ? oneLine(suggestion) || undefined : undefined;
     } catch {
         return undefined;
     }
 }
 
-async function shapeResolvedResult(value: unknown, maxLength: number): Promise<ReturnType<typeof shapeResult>> {
+async function shapeResolvedResult(value: unknown, place: RemotePlace | undefined, maxLength: number): Promise<IShapedResult> {
     const descriptor = getAiVision(value);
+    const remote = remoteReader(descriptor);
+    if (remote) return shapeRemoteAnswer(await remote.summarize({ into: [], maxLength }), maxLength);
     if (descriptor?.summarize) return shapeResult(await descriptor.summarize(), maxLength);
-    return shapeResult(value, maxLength);
+    return shapeAt(value, place, maxLength);
 }
