@@ -1,3 +1,4 @@
+import { PathError } from "./errors.js";
 import { remoteReader } from "./remote-data.js";
 import type { IRemoteAsk } from "./remote-data.js";
 import { dataEntry } from "./shown-content.js";
@@ -55,8 +56,8 @@ export function assertAppName(target: unknown, name: string): void {
     if (isObject(target) && isLanguageMember(target, name)) throw languageNameError(name);
 }
 
-function languageNameError(name: string): Error {
-    return new Error(`"${name}" belongs to the JavaScript language, not to the app; a path cannot use it.`);
+function languageNameError(name: string): PathError {
+    return new PathError(`"${name}" belongs to the JavaScript language, not to the app; a path cannot use it.`, "unknown-member");
 }
 
 function holderOf(target: object, name: string): object | undefined {

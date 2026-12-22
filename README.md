@@ -105,6 +105,8 @@ const callTool = createCallTool(model);
 
 `callTool({ path: "greet", args: ["Ada"] })` answers one text block, `hello, Ada!`. A method that returns nothing answers `null`. `formatCallResult` writes the whole envelope and not only `result`: a cut value, a `warning` or an error `code` that the agent does not see looks like a complete answer. See [The answer as text](#the-answer-as-text).
 
+To ask the user before the agent changes something, pass `{ approve }` as the fourth argument of `resolveCall`: see [Approval](#approval).
+
 A generalized description for that tool is:
 
 ```text
@@ -170,7 +172,7 @@ The engine stays on the host and only the shape crosses the boundary. Hint paths
 
 | Import | Contents |
 |---|---|
-| `ai-vision` | Core descriptors, resolver, hints, search, shaping, the answer as text, validation, remote proxy, and timeout precedence. |
+| `ai-vision` | Core descriptors, resolver, approval, hints, search, shaping, the answer as text, validation, remote proxy, and timeout precedence. |
 | `ai-vision/dom` | `createElements`, `highlightElement`, `installHighlightOverlay`, and `highlightOverlaySource`. |
 | `ai-vision/remote` | `expose`, `IAiVisionRemote`, and remote wire types. |
 | `ai-vision/ui-highlight.js` | The raw dependency-free ASCII-only overlay script. |
@@ -209,7 +211,7 @@ Each `IAiMember` has:
 | `kind` | Either `property` or `method`. |
 | `summary` | One-sentence member description. |
 | `signature` | Optional one-line method signature. |
-| `caution` | Optional warning printed with the member. |
+| `caution` | Optional warning printed with the member, and shown when the app asks its user (see [Approval](#approval)). |
 | `writable` | For properties, allows assignment through `value`. |
 | `node` | Says the property value is another safe AiVision node that search may follow. |
 | `hidden` | The member resolves normally but is left out of discovery: hints, `$help`, `$describe`, `helpSearch` and "Did you mean" suggestions. Use it for aliases of listed members and host-internal members. It crosses `remote`. |
@@ -270,6 +272,142 @@ const descriptor = {
 - The answer is `{ ok: true }` only after the promise resolves. What it throws is the error of the call, with its `code`.
 - A `writable` member whose value comes only from `provide` needs `assign`; without it the assignment is an error.
 - When the member holds a text and an object or array arrives, it is written as JSON text: clients parse a text that happens to be JSON.
+
+### Approval
+
+An agent acts through one tool, so the client that shows "allow this tool?" cannot tell a harmless call from a dangerous one. The
+`approve` hook gives that decision to your app. It is asked **before** each action, and only `true` lets the action run.
+
+```js
+import { createInterface } from "node:readline/promises";
+import { formatCallResult, resolveCall } from "ai-vision";
+
+/** Shows one action and returns "yes", "no" or "always". In an app with windows this is a dialog. */
+async function showDialog(text, canRemember) {
+    const terminal = createInterface({ input: process.stdin, output: process.stdout });
+    const choices = canRemember ? "yes, no, always (for this session, with any arguments)" : "yes, no";
+    const answer = await terminal.question(`The agent wants to do this:\n  ${text}\nAllow it? ${choices}: `);
+    terminal.close();
+    return answer.trim().toLowerCase();
+}
+
+/** The approval of one agent session. Forget it with the session. */
+function createApproval() {
+    const allowed = new Set();
+    let previous = Promise.resolve();
+
+    async function decide(request) {
+        if (request.key && allowed.has(request.key)) return true;
+        const answer = await showDialog(request.text, request.key !== undefined);
+        if (answer === "always" && request.key) allowed.add(request.key);
+        return answer === "yes" || answer === "always";
+    }
+
+    // One dialog at a time, also when the agent makes several calls at once.
+    return request => {
+        const answer = previous.then(() => decide(request));
+        previous = answer.catch(() => undefined);
+        return answer;
+    };
+}
+
+const notes = {
+    items: ["Milk", "Bread"],
+    clear() { notes.items = []; },
+    add(text) { return notes.items.push(text); },
+    aiVision: {
+        kind: "Notes",
+        summary: "A list of notes.",
+        members: [
+            { name: "items", kind: "property", summary: "The notes." },
+            { name: "add", kind: "method", signature: "add(text)", summary: "Add a note." },
+            { name: "clear", kind: "method", signature: "clear()", summary: "Remove all notes.", caution: "it cannot be undone" },
+        ],
+    },
+};
+
+const seenKinds = new Set();
+const approve = createApproval();
+for (const request of [
+    { path: "items" },                       // a plain read: nobody is asked
+    { path: "add", args: ["Tea"] },          // asked; answer "always" here ...
+    { path: "add", args: ["Coffee"] },       // ... and this one is not asked
+    { path: "clear", args: [] },             // asked, with the caution
+]) {
+    const answer = await resolveCall(notes, request, seenKinds, { approve });
+    console.log(formatCallResult(answer).content[0].text);
+}
+```
+
+The dialog for the last call says `Call clear() — CAUTION: it cannot be undone. Remove all notes.`
+
+**What is asked about**
+
+| The path does | Asked |
+|---|---|
+| Call a method, also in the middle of a path | Yes, for each call |
+| Assign a property | Yes |
+| Read a member with a `caution` | Yes. Not when it is a `node`: reading that is safe by declaration, and its `caution` is about what its members do |
+| Read anything else | Only with `approveReads: true`. Then each member and item on the way is asked about, so `pages[0].title` asks three times |
+| `$help`, `$describe`, hints, naming a method without calling it | No |
+
+Nothing is asked about a request that cannot work: an unknown member or a property that is not `writable` is an error first. The hook is given to one
+`resolveCall`, not to the library, so a user's own script can call without it. Without `approve` nothing changes.
+
+**What the hook gets**
+
+| Field | Meaning |
+|---|---|
+| `text` | The action on one line for a dialog, at most `APPROVAL_TEXT_LIMIT` (600) characters. Long arguments are shortened, with a mark; `args` and `value` have them in full |
+| `action` | `call`, `write` or `read` |
+| `key` | What to remember for "always allow this". See below |
+| `path`, `canonicalPath` | The member without its arguments: as the agent wrote it (`pages[0].close`), and from the nearest `identity()` (`pages["a1"].close`) |
+| `kind`, `member` | The kind of the node, and the member as you declared it: its `caution`, and any field you added, for a policy of your own |
+| `origin` | Who wrote the node, when it is not your app: `page`, or `remote` when `createRemoteProxy` got no name. **Absent means it is your own.** The texts in `member` are then theirs; in `text` they are in quotes, after the name of their author |
+| `args`, `value` | What is passed or assigned |
+
+**The answer.** `true` allows. `false` denies. A text denies and is the reason that the agent gets. **Everything else denies too**: no answer, an object, an error that
+the hook throws. The agent gets an `error` with `reason: "denied"`, which tells it not to try again. The library has no timeout: if you stop waiting, or answer the
+agent before the user did, let the hook return `false`, or a late "yes" still runs the action.
+
+**`key`** is the same for the same action on the same member of the same node, whatever the arguments. It changes when the `caution` or the `origin` changes. It is absent
+where the place cannot be recognized again: below the result of a method, and behind a position such as `rows[0]` on a node without `identity()`. Do not offer "always"
+there. A page that is replaced by another one at the same place has the same key when both have the same `origin`, so put the author in it
+(`origin: "page example.com"`), or forget the keys when the remote changes.
+
+**After the answer** the library checks that what was approved is what runs, because the user may have thought for a while:
+
+- The arguments and the value are copies from before the question. (Only of plain data: an instance of a class stays the same object.)
+- The path must still lead to the same node, the member must be declared as before, and nothing on the way may be `restricted`. If the pages were reordered, `pages[0]` is
+  another page. For this the properties and items on the way are read again; calls and members with a `caution` are not repeated.
+- In a remote, an item that is named by a number is compared by what a read of it shows, which takes a request before the question and one after it. If the
+  items show values that change all the time, let the list take a key too. Everything else in a remote is found by the remote when the request arrives.
+
+If something is different, nothing is done, and the answer is an `error` with `reason: "changed"`. A node is recognized by being the same object or by its `identity()`. **If your app
+makes a new object for each access, give the node an `identity()`**; without one a replaced node cannot be noticed.
+
+When a call earlier on the path ran and a later one is denied, the message says how far the path has run, and `called` is set. An approval guards this
+tool and is not a sandbox: a method that runs a script can do whatever the script can.
+
+#### What a call would do
+
+`classifyCall(root, request)` tells it before the call and runs nothing: for the progress text of a tool, or to choose a timeout.
+
+```js
+await classifyCall(notes, { path: "clear", args: [] });
+// → { action: "call", asks: true, first: { action: "call", path: "clear", member: { … }, text: "Call clear() — …", … } }
+```
+
+| Field | Meaning |
+|---|---|
+| `action` | The most the request can do. `read`: it calls and assigns nothing. A path that cannot be followed is judged by how it is written, so a call never looks like a read |
+| `asks`, `first` | Whether `approve` would be asked, and its first question. Without one, `first` is the read at the end |
+| `unseen` | The rest of the path behind `first`. In `open("a").save()` it is `save()`: **what is there depends on what `open` returns**, so nothing is known about it |
+| `error`, `reason` | The request would fail |
+
+It reads the plain properties and items on the way, not the value at the end. Pass `{ approveReads: true }` when the hook has it. It is a forecast, and the app may change before the call:
+**to allow or refuse a call, use `approve`**, which decides at the moment it matters. For example, an app that only lets an agent read passes
+`approve: request => request.member?.readOnly === true || "This workspace is read-only."`, with `readOnly` as a field of its own on the methods that change nothing.
 
 ### Member help
 
@@ -353,6 +491,9 @@ I add a row" instead of guessing:
 ```
 
 backed by `(query, limit) => helpSearch(root, query, limit)`.
+
+A search only reads what the model declares as safe, so it needs no approval: it never calls a method and never reads a member with a `caution` that is not a
+`node`. A child that is listed with a call (`.find("x")`) can be a result, but what is behind it is not searched.
 
 ### Reading a descriptor as data
 
@@ -472,8 +613,21 @@ another global name. Signal delivery failures go to `onWarning`.
 
 ### Errors
 
-A failed call returns `{ path, error, code?, resolvedUpTo?, hint? }` instead of `result`. `error` is
-the message. When a member throws (a getter, a method, a rejected promise, an index hop, or a
+A failed call returns `{ path, error, reason?, code?, resolvedUpTo?, hint? }` instead of `result`. `error` is
+the message.
+
+**`reason`** says why the library refused, so a host need not read the message. It is absent when code of the app or a remote failed.
+
+| `reason` | Meaning |
+|---|---|
+| `invalid-path`, `invalid-request` | The path cannot be parsed, or `args` or `value` do not fit it. Nothing was looked at |
+| `unknown-member`, `no-item` | A node has no such member; a node or plain data has nothing under this key |
+| `not-callable`, `not-writable` | It is there, but a path cannot call it or assign to it |
+| `not-described` | `$help` or `$describe` of a value without a descriptor |
+| `restricted` | `restricted()` of a node on the path |
+| `denied`, `changed` | See [Approval](#approval) |
+
+**`code`** comes from your app. When a member throws (a getter, a method, a rejected promise, an index hop, or a
 failed assignment) and the thrown value has its own non-empty string `code` — for example
 `Object.assign(new Error("Denied by the user"), { code: "rejected" })`, or Node's `ENOENT` —
 the envelope keeps it as `code`. An error without a string `code`, and the resolver's own
@@ -522,7 +676,7 @@ whenever anything is missing, at any depth:
 | Inside a list or object | A mark in that place: a text ends in `… [30000 chars total]`, a list in `{ kind: "truncated", note: "673 more items" }`, an object in `"…": "12 more fields"` |
 
 A cut list or object at the top has no mark, only the flags, so its entries are all real. `called` next to `truncated` says that a
-method on the path ran, and runs again when the call is repeated.
+method on the path ran, and runs again when the call is repeated. (It is also set on an answer with `reason` `denied` or `changed`.)
 
 Two more limits apply. A list shows at most 500 items, or one for every 40 characters of `maxLength` when that is more. Data nested
 deeper than 12 levels ends in `{ kind, note: "depth limit; …" }`.

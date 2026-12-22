@@ -1,10 +1,13 @@
+import { approvalGuard } from "./approval.js";
+import type { IApprovalOptions } from "./approval.js";
+import { errCode, errMessage, PathError } from "./errors.js";
+import type { CallErrorReason } from "./errors.js";
 import { buildErrorHint, buildHint, IHint } from "./hint.js";
-import { formatPath, parsePath, PathSegment, PathSyntaxError } from "./path-parser.js";
+import { formatPath } from "./path-parser.js";
+import { carryOut, planRequest } from "./request.js";
 import { lengthLimit } from "./result-shaper.js";
 import type { IShapedResult } from "./result-shaper.js";
-import { About, PathError, splitPath, Walk } from "./walk.js";
-import { noArgumentsWarning } from "./argument-validation.js";
-import { errCode, errMessage } from "./errors.js";
+import { About, Walk } from "./walk.js";
 import type { IAiEventsBlock } from "./events.js";
 
 /**
@@ -15,6 +18,7 @@ import type { IAiEventsBlock } from "./events.js";
  *
  * - What the request itself makes impossible is refused before the walk starts, so nothing has run.
  * - A request that says `args` or `value` calls or assigns, or its answer says that nothing was done.
+ * - With an approval hook, nothing is called or assigned before the hook has allowed it (`approval.ts`).
  * - The caller always gets an envelope, also when code of the app throws: before the result exists
  *   that is an `error`; afterwards it is a `warning` next to the result.
  */
@@ -48,11 +52,15 @@ export interface ICallResult {
     totalLength?: number;
     shown?: number;
     total?: number;
-    /** Next to `truncated`: a method on the path ran, and runs again when the call is repeated. */
+    /** A method on the path ran, and runs again when the call is repeated. Set next to `truncated`, and when
+     *  an approval was needed further on and not given (`reason` is `denied` or `changed`). */
     called?: boolean;
     hint?: IHint;
     warning?: string;
     error?: string;
+    /** On error: why the library refused. Absent when code of the app or a remote failed. `denied` is the decision of
+     *  the app or its user: the same request will not do better. */
+    reason?: CallErrorReason;
     /**
      * On error: the thrown error's own string `code` (e.g. `"rejected"`, `"ENOENT"`), when it had
      * one. Absent for uncoded errors and for the resolver's own path errors.
@@ -69,103 +77,42 @@ export interface ICallResult {
  */
 export type SeenKinds = Set<string>;
 
+/** How the host lets a call run. None of it comes from the agent: never fill it from the request. */
+export interface ICallOptions extends IApprovalOptions {}
+
 /** What goes into the envelope next to `path`. */
 type Answer = Omit<ICallResult, "path">;
 
-export async function resolveCall(root: unknown, request: ICallRequest, seenKinds: SeenKinds = new Set()): Promise<ICallResult> {
+export async function resolveCall(
+    root: unknown,
+    request: ICallRequest,
+    seenKinds: SeenKinds = new Set(),
+    options: ICallOptions = {},
+): Promise<ICallResult> {
+    if ((seenKinds as ICallOptions | null)?.approve !== undefined) {
+        // Without this the hook would be ignored, and the call would run.
+        throw new TypeError("resolveCall(root, request, seenKinds, options): \"approve\" belongs into the fourth argument.");
+    }
     const path = request.path ?? "";
-    const walk = new Walk(root, lengthLimit(request.maxLength));
+    const walk = new Walk(root, { maxLength: lengthLimit(request.maxLength), guard: approvalGuard(options) });
     const hints = new Hints(walk, seenKinds, request.hints ?? "auto");
     try {
-        return { path, ...await answer(walk, path, request, hints) };
+        return { path, ...await answer(walk, request, hints) };
     } catch (error) {
         return { path, ...await failure(walk, error, hints) };
     }
 }
 
-async function answer(walk: Walk, path: string, request: ICallRequest, hints: Hints): Promise<Answer> {
-    let segments: PathSegment[];
-    try {
-        segments = parsePath(path);
-    } catch (error) {
-        const message = error instanceof PathSyntaxError ? error.message : errMessage(error);
+async function answer(walk: Walk, request: ICallRequest, hints: Hints): Promise<Answer> {
+    const plan = planRequest(request);
+    if ("error" in plan) {
+        if (plan.reason !== "invalid-path") return { ...plan };
         const { hint } = await hints.node();
-        return { error: `Invalid path: ${message}`, resolvedUpTo: "", ...(hint ? { hint } : {}) };
+        return { ...plan, resolvedUpTo: "", ...(hint ? { hint } : {}) };
     }
-    const refusal = refusalOf(segments, request);
-    if (refusal) return { error: refusal };
-
-    const { steps, about } = splitPath(segments);
-    if (about) {
-        await walk.follow(steps);
-        return explain(walk, about);
-    }
-    const last = steps.at(-1);
-    if (hasValue(request) && last?.type === "member") {
-        await walk.follow(steps.slice(0, -1));
-        await assign(walk, last.name, request.value);
-        return { result: { ok: true } };
-    }
-    if (request.args && last?.type === "call") {
-        await walk.follow([...steps.slice(0, -1), { ...last, args: request.args }]);
-        return shown(walk, hints);
-    }
-    await walk.follow(steps);
-    if (!request.args) return shown(walk, hints);
-    if (walk.method) {
-        await walk.callNamed(request.args);
-        return shown(walk, hints);
-    }
-    // Models often send `args: []` along with a read. The answer is the value, and it says that nothing ran.
-    return shown(walk, hints, last?.type === "member"
-        ? noArgumentsWarning(last.name, request.args)
-        : `Nothing was called: "${walk.address}" is a value, not a method. Read it without "args".`);
-}
-
-/** The checks that need no walk: a request that contradicts itself must not run a call on its path first. */
-function refusalOf(segments: readonly PathSegment[], request: ICallRequest): string | undefined {
-    const { args } = request;
-    const target = segments.at(-1);
-    if (hasValue(request)) {
-        if (args) return "\"args\" and \"value\" are mutually exclusive: call a method, or assign a property, not both.";
-        if (!target || target.type === "call" || target.type === "index") return "\"value\" needs a path ending in a writable property name.";
-    }
-    if (args && !target) return "\"args\" needs a path ending in a method.";
-    if (args && target?.type === "call" && target.args.length > 0 && !sameArguments(target.args, args)) {
-        return "Different arguments are given in the path and in \"args\". Nothing was called. Write the path without them and pass them in \"args\".";
-    }
-    return undefined;
-}
-
-function hasValue(request: ICallRequest): boolean {
-    return Object.hasOwn(request, "value") && request.value !== undefined;
-}
-
-/** Inline arguments are JSON literals, so equal JSON is equal arguments. */
-function sameArguments(inline: readonly unknown[], args: readonly unknown[]): boolean {
-    try {
-        return JSON.stringify(inline) === JSON.stringify(args);
-    } catch {
-        return false; // a value JSON cannot hold was not written in the path
-    }
-}
-
-async function assign(walk: Walk, name: string, value: unknown): Promise<void> {
-    try {
-        await walk.assign(name, value);
-    } catch (error) {
-        if (error instanceof PathError) throw error;
-        const type = Array.isArray(value) ? "array" : typeof value;
-        const advice = type === "object" || type === "array"
-            ? " If the property holds text, pass \"value\" as a string (JSON.stringify structured data first)."
-            : "";
-        const reason = errMessage(error);
-        const code = errCode(error);
-        throw Object.assign(
-            new Error(`Assigning ${type} to "${name}" failed: ${reason}${/[.!?]$/.test(reason) ? "" : "."}${advice}`),
-            code ? { code } : {},
-        );
-    }
+    const { assigned, warning } = await carryOut(walk, plan);
+    if (plan.about) return explain(walk, plan.about);
+    return assigned ? { result: { ok: true } } : shown(walk, hints, warning);
 }
 
 async function explain(walk: Walk, about: About): Promise<Answer> {
@@ -174,6 +121,7 @@ async function explain(walk: Walk, about: About): Promise<Answer> {
     const action = about === "help" ? "explain" : "describe";
     return {
         error: `"${walk.address || "(root)"}" has no AiVision descriptor; nothing to ${action}. Its value is shown instead.`,
+        reason: "not-described",
         ...await walk.read(),
     };
 }
@@ -210,12 +158,22 @@ async function shown(walk: Walk, hints: Hints, argumentWarning?: string): Promis
 /** The answer when the walk stopped, with the hint for the node where it did. */
 async function failure(walk: Walk, error: unknown, hints: Hints): Promise<Answer> {
     const { hint } = error instanceof PathError ? await hints.forError(error) : await hints.node();
-    return { ...errorFields(error), resolvedUpTo: walk.address, ...(hint ? { hint } : {}) };
+    const { reason } = errorFields(error);
+    return {
+        ...errorFields(error),
+        ...(walk.called && (reason === "denied" || reason === "changed") ? { called: true } : {}),
+        resolvedUpTo: walk.address,
+        ...(hint ? { hint } : {}),
+    };
 }
 
-function errorFields(error: unknown): Pick<ICallResult, "error" | "code"> {
+function errorFields(error: unknown): Pick<ICallResult, "error" | "reason" | "code"> {
     const code = errCode(error);
-    return { error: errMessage(error), ...(code ? { code } : {}) };
+    return {
+        error: errMessage(error),
+        ...(error instanceof PathError ? { reason: error.reason } : {}),
+        ...(code ? { code } : {}),
+    };
 }
 
 /**

@@ -1,6 +1,7 @@
 ﻿import { joinChildPath, parsePath } from "./path-parser.js";
 import { formatMember } from "./hint.js";
 import { oneLine, originMark } from "./text.js";
+import { READ_ONLY_GUARD } from "./approval.js";
 import { visibleMembers } from "./types.js";
 import type { IAiChild, IAiVisionDescriptor } from "./types.js";
 import { splitPath, Walk } from "./walk.js";
@@ -9,7 +10,8 @@ import { splitPath, Walk } from "./walk.js";
  * Full-text search over the descriptor graph.
  *
  * Walks from the root through `children()` and through properties a descriptor marked `node: true`,
- * so the walk is side-effect free by construction: it visits only what a node declared safe.
+ * so the walk is side-effect free by construction: it visits only what a node declared safe. It never calls: a child
+ * that is listed with a call (`.find("x")`) is a result, but the search does not look behind it.
  * Results are ranked by query coverage, exact-word matches, hit origin, then concrete instance path.
  */
 
@@ -57,7 +59,7 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
     const queryTokens = substantiveTokens.length > 0 ? substantiveTokens : allQueryTokens;
     const candidates: SearchCandidate[] = [];
     const seenKinds = new Set<string>();
-    const queue: Array<{ walk: Walk; path: string; depth: number }> = [{ walk: new Walk(root), path: "", depth: 0 }];
+    const queue: Array<{ walk: Walk; path: string; depth: number }> = [{ walk: new Walk(root, { guard: READ_ONLY_GUARD }), path: "", depth: 0 }];
     let visited = 0;
     let traversalOrder = 0;
 
@@ -231,7 +233,7 @@ function originRank(origin: IHelpSearchOrigin | undefined): number {
 
 /**
  * Follows a member or a child segment from a node, by the rules of any path. `undefined` when it does
- * not lead to a node.
+ * not lead to a node, or only through something that an approval hook would be asked about.
  * @param listed the children of the node, when the segment is one of them.
  */
 async function stepTo(from: Walk, segment: string, listed?: readonly IAiChild[]): Promise<Walk | undefined> {

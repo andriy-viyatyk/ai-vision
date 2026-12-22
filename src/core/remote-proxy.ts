@@ -100,6 +100,7 @@ export function createRemoteProxy(
             },
         };
         registerRemoteReader(descriptor, {
+            shape: nodeShape,
             provide,
             index,
             summarize: ask => summarize(ask) as Promise<RemoteAnswer>,

@@ -23,9 +23,17 @@ What changes, and how to upgrade:
 - **A `writable` member that only `provide()` serves needs the new `assign`.** Without it the assignment is an error; it added an unused property to the
   object and answered `ok`.
 - An async `index()` that finds nothing is `No item …`, like a synchronous one; it was `null`.
+- **`helpSearch` never calls a method and never reads a member with a `caution` that is not a `node`.** It ran a child that is listed with a call (`.find("x")`) to search behind it. The
+  child is still a result.
 
 New:
 
+- **Approval.** `resolveCall(root, request, seenKinds, { approve })` asks your app before each method call, each assignment and each read of a member with a
+  `caution`. Only `true` lets it run; `false`, a text, an error or anything else denies it. The hook gets the action, a line of text for a dialog, a
+  key for "always allow this", the member, the arguments and, for a remote, who wrote it. After the answer the place is checked again, so what was approved is what
+  runs. Without the option nothing changes. See "Approval" in the README.
+- `classifyCall(root, request)` says before a call whether it would only read, call or assign, and with which member, without running it.
+- `reason` on every error of the library itself: `invalid-path`, `unknown-member`, `no-item`, `not-writable`, `restricted`, `denied` and others.
 - `assign(name, value)` on a descriptor: takes every assignment to a `writable` member, may be async, and throws to refuse.
 - One walk for `resolveCall`, `expose` and `helpSearch`. The same path gives the same answer in each: async properties in the middle of a path work
   in a remote, `map.key`, `map["key"]` and `set[0]` work locally, and arrays and maps with a descriptor have their items without `index()`.

@@ -125,7 +125,7 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
     async function handleRequest(modelRoot: object, request: IAiRemoteRequest): Promise<IAiRemoteResponse> {
         if (disposed) return { ok: false, error: "The AiVision remote has been disposed." };
         try {
-            const walk = new Walk(modelRoot, lengthLimit(request.maxLength));
+            const walk = new Walk(modelRoot, { maxLength: lengthLimit(request.maxLength) });
             switch (request.action) {
                 case "ai:children": {
                     const descriptor = await nodeAt(walk, request.path);
@@ -327,7 +327,7 @@ async function setAnswer(walk: Walk, request: IAiRemoteRequest): Promise<Success
     const { steps } = splitPath(parsePath(request.path));
     const last = steps.at(-1);
     if (last?.type !== "member") throw new Error("A set request must end in a property name.");
-    await walk.follow(steps.slice(0, -1));
+    await walk.follow(steps.slice(0, -1), true);
     await walk.assign(last.name, request.value);
     return { ok: true, result: { ok: true } };
 }

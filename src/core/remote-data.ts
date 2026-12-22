@@ -1,3 +1,4 @@
+import type { IAiNodeShape } from "./remote-types.js";
 import type { IAiChild, IAiVisionDescriptor } from "./types.js";
 import { isMap, isPlainObject, isSet } from "./value-kind.js";
 
@@ -117,6 +118,8 @@ export function describeCut(flags: ICutFlags): string {
  * send the rest of the path along, so the remote answers for exactly what the path names.
  */
 export interface IRemoteReader {
+    /** What the remote declared for the node and everything below it. */
+    readonly shape: IAiNodeShape;
     provide(name: string, ask: IRemoteAsk): { value: unknown } | undefined;
     index(key: DataKey, ask: IRemoteAsk): unknown;
     summarize(ask: IRemoteAsk): Promise<RemoteAnswer>;

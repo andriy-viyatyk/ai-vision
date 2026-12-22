@@ -1,3 +1,6 @@
+import { approvalRequest, copyData, isSameRequest, isSensitive, outdated } from "./approval.js";
+import type { CallAction, IApprovalRequest, IGuard } from "./approval.js";
+import { PathError } from "./errors.js";
 import { buildDescription, buildHelp, buildMemberHelp } from "./hint.js";
 import { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
 import { assignMember, callAdvice, IDENTIFIER, isObject, isRemoteName, readItem, readMember } from "./node-access.js";
@@ -8,7 +11,7 @@ import type { DataKey, IRemoteAsk } from "./remote-data.js";
 import { DEFAULT_MAX_LENGTH, isCutInside, shapeDescription, shapeRemoteAnswer, shapeResult } from "./result-shaper.js";
 import type { IShapedResult } from "./result-shaper.js";
 import { dataEntry, kindOfData, noEntryReason, shownValue } from "./shown-content.js";
-import { oneLine } from "./text.js";
+import { oneLine, sentence } from "./text.js";
 import { getAiVision } from "./types.js";
 import type { IAiChild, IAiMember, IAiVisionDescriptor } from "./types.js";
 import { isMap } from "./value-kind.js";
@@ -27,6 +30,7 @@ import { isMap } from "./value-kind.js";
  * - Naming a method without calling it does nothing. The walk stops there: `method` is set.
  * - A node of a remote model is asked for exactly what the path names: the keys that follow a member
  *   travel with its request, because the value that comes back is shaped for reading and may be cut.
+ * - A guard, when there is one, stands in front of everything that the path does (`approval.ts`).
  */
 
 /** A segment that moves the walk on. */
@@ -42,19 +46,9 @@ export function splitPath(segments: readonly PathSegment[]): { readonly steps: r
         : { steps: segments as readonly Step[] };
 }
 
-/** A path that the model does not have or does not allow, as opposed to code of the app that threw. */
-export class PathError extends Error {
-    /** @param hint what to send with it about the node: the usual hint, the member list for a wrong
-     *   name, or nothing because the message names the right one. */
-    constructor(message: string, readonly hint: "node" | "members" | "none" = "node") {
-        super(message);
-        this.name = "PathError";
-    }
-}
-
 /** One thing that a path does to a node of the app. */
 interface IEffect {
-    readonly action: "read" | "call" | "write";
+    readonly action: CallAction;
     /** The step that is taken; the full path is the path so far with it. */
     readonly step: Step;
     /** The member; absent for an item. */
@@ -63,6 +57,16 @@ interface IEffect {
     readonly member?: IAiMember;
     readonly args?: readonly unknown[];
     readonly value?: unknown;
+}
+
+export interface IWalkOptions {
+    /** The size limit of the answer; a remote is asked for no more. */
+    readonly maxLength?: number;
+    /** `undescribed` as inherited from above the root. */
+    readonly open?: boolean;
+    /** The live children of the root, when the caller has just read them. */
+    readonly listed?: readonly IAiChild[];
+    readonly guard?: IGuard;
 }
 
 interface RemotePlace {
@@ -86,19 +90,19 @@ export class Walk {
     private place?: RemotePlace;
     /** The descriptor of the current value, once it was read. */
     private described?: { readonly descriptor: IAiVisionDescriptor | undefined };
+    /** How many steps are behind the last one that must not be taken twice: a call, or a read with a `caution`. */
+    private taken = 0;
+    private readonly maxLength: number;
+    private open: boolean;
+    private readonly listed?: readonly IAiChild[];
+    private readonly guard?: IGuard;
 
-    /**
-     * @param maxLength the size limit of the answer; a remote is asked for no more.
-     * @param open `undescribed` as inherited from above the root.
-     * @param listed the live children of the root, when the caller has just read them.
-     */
-    constructor(
-        root: unknown,
-        private readonly maxLength = DEFAULT_MAX_LENGTH,
-        private open = false,
-        private readonly listed?: readonly IAiChild[],
-    ) {
+    constructor(root: unknown, { maxLength = DEFAULT_MAX_LENGTH, open = false, listed, guard }: IWalkOptions = {}) {
         this.values = [root];
+        this.maxLength = maxLength;
+        this.open = open;
+        this.listed = listed;
+        this.guard = guard;
     }
 
     get current(): unknown {
@@ -130,25 +134,36 @@ export class Walk {
      * else from the root. `undefined` when what a method returned lies in between.
      */
     canonicalPath(): string | undefined {
+        return this.anchor()?.path;
+    }
+
+    /** `canonicalPath`, and whether a position is in the part that no `identity` gave. */
+    private anchor(): { readonly path: string; readonly positional: boolean } | undefined {
         for (let at = this.path.length; at >= 0; at--) {
             const identity = getAiVision(this.values[at])?.identity?.();
-            const rest = this.path.slice(at);
-            if (identity !== undefined) return rest.length ? joinChildPath(identity, formatPath(rest)) : identity;
-            if (this.path[at - 1]?.type === "call") return undefined;
+            if (identity !== undefined || at === 0) {
+                const rest = this.path.slice(at);
+                return {
+                    path: rest.length ? joinChildPath(identity ?? "", formatPath(rest)) : identity ?? "",
+                    positional: rest.some(isPosition),
+                };
+            }
+            if (this.path[at - 1].type === "call") return undefined;
         }
-        return this.address;
+        return undefined;
     }
 
     /** Another walk that starts at the current value, under the same rules. */
     branch(listed?: readonly IAiChild[]): Walk {
         void this.descriptor; // it decides about `open`
-        return new Walk(this.current, this.maxLength, this.open, listed);
+        return new Walk(this.current, { maxLength: this.maxLength, open: this.open, listed, guard: this.guard });
     }
 
     // ── Moving ──────────────────────────────────────────────────────────────────────────────────
 
-    async follow(steps: readonly Step[]): Promise<void> {
-        for (let at = 0; at < steps.length;) at += await this.take(steps[at], steps.slice(at + 1));
+    /** @param more the caller goes on from where they lead, so none of them is the last thing that the path does. */
+    async follow(steps: readonly Step[], more = false): Promise<void> {
+        for (let at = 0; at < steps.length;) at += await this.take(steps[at], steps.slice(at + 1), more);
     }
 
     /** Calls the method that the last step named (`method`). */
@@ -157,7 +172,7 @@ export class Walk {
         if (inBrackets) {
             // Hosts classify a call by its path, and a path that ends in brackets is a read.
             const advice = IDENTIFIER.test(name) ? ` Call it as "${this.address}".` : "";
-            throw new PathError(`Nothing was called: a name in brackets is only read.${advice}`);
+            throw new PathError(`Nothing was called: a name in brackets is only read.${advice}`, "not-callable");
         }
         this.values.pop();
         this.path.pop();
@@ -168,17 +183,17 @@ export class Walk {
     async assign(name: string, value: unknown): Promise<void> {
         const descriptor = this.enter();
         if (!descriptor && !this.isOpen()) {
-            throw new PathError(`"${name}" cannot be assigned: ${this.here} is ${kindOfData(this.current)}, not a node of the model.`);
+            throw new PathError(`"${name}" cannot be assigned: ${this.here} is ${kindOfData(this.current)}, not a node of the model.`, "not-writable");
         }
         const member = await this.declared(name);
         if (descriptor && !member?.writable) {
-            throw new PathError(`"${name}" is not writable on ${descriptor.kind}.`, "members");
+            throw new PathError(`"${name}" is not writable on ${descriptor.kind}.`, "not-writable", "members");
         }
-        await this.perform({ action: "write", step: { type: "member", name }, name, member, value });
+        await this.perform({ action: "write", step: { type: "member", name }, name, member, value }, true);
     }
 
     /** Takes one step, and as many of `next` as a remote has followed. Returns how many in all. */
-    private async take(step: Step, next: readonly Step[]): Promise<number> {
+    private async take(step: Step, next: readonly Step[], more = false): Promise<number> {
         const descriptor = this.enter();
         if (!descriptor && step.type !== "call") {
             const entry = await this.readData(keyOf(step));
@@ -188,8 +203,9 @@ export class Walk {
 
         const name = step.type === "index" ? await this.memberInBrackets(step.key) : step.name;
         const ask = this.askFor(step, next);
+        const last = !more && (next.length === 0 || (next.length === ask?.into.length && !this.isRemoteNode(name)));
         if (name === undefined) {
-            const item = await this.perform({ action: "read", step }, ask);
+            const item = await this.perform({ action: "read", step }, last, ask);
             if (item === undefined) throw this.noEntry(keyOf(step));
             return this.arrive(step, item, next);
         }
@@ -197,7 +213,7 @@ export class Walk {
         const member = await this.declared(name);
         if (step.type === "call") {
             if (member?.kind === "property" && !this.open) throw notAMethod(name);
-            const result = await this.perform({ action: "call", step, name, member, args: step.args }, ask);
+            const result = await this.perform({ action: "call", step, name, member, args: step.args }, last, ask);
             this.called = true;
             return this.arrive(step, result, next);
         }
@@ -209,7 +225,7 @@ export class Walk {
             if (typeof method !== "function") throw this.noMethod(name);
             return this.arrive(spelled, method, next, { member, method: { name, inBrackets } });
         }
-        const value = await this.perform({ action: "read", step: spelled, name, member }, ask);
+        const value = await this.perform({ action: "read", step: spelled, name, member }, last, ask);
         if (value === undefined && !descriptor && !(name in (this.current as object))) throw this.noEntry(keyOf(step));
         if (typeof value === "function" && !member) {
             return this.arrive(spelled, value, next, { method: { name, inBrackets } });
@@ -221,9 +237,9 @@ export class Walk {
     private enter(): IAiVisionDescriptor | undefined {
         const descriptor = this.descriptor;
         const restricted = descriptor?.restricted?.();
-        if (restricted) throw new PathError(restricted);
+        if (restricted) throw new PathError(restricted, "restricted");
         if (this.method && !descriptor) {
-            throw new PathError(`"${this.address}" is a method and was not called, so nothing is under it. ${callAdvice(this.address)}`);
+            throw new PathError(`"${this.address}" is a method and was not called, so nothing is under it. ${callAdvice(this.address)}`, "unknown-member");
         }
         return descriptor;
     }
@@ -239,6 +255,7 @@ export class Walk {
         this.member = as.member;
         this.method = as.method;
         this.place = as.place;
+        if (step.type === "call" || (!as.method && isSensitive("read", as.member))) this.taken = this.path.length;
         if (!(reached instanceof RemoteAnswer)) {
             this.values.push(reached);
             return 1;
@@ -256,8 +273,10 @@ export class Walk {
      * Everything that a path does to a node happens here: a member or an item is read, a method is
      * called, a property is assigned, also in the middle of a path and in a remote. What a path only
      * looks at does not pass: entries of data, a method that is named and not called, `$help`.
+     * @param last what follows on the path, if anything, is only read from the value.
      */
-    private async perform(effect: IEffect, ask?: IRemoteAsk): Promise<unknown> {
+    private async perform(planned: IEffect, last: boolean, ask?: IRemoteAsk): Promise<unknown> {
+        const effect = this.guard ? await this.guarded(this.guard, planned, last, ask) : planned;
         const { current: node, descriptor } = this;
         const { action, step, name, args = [], value } = effect;
         if (name === undefined) return readItem(node, descriptor!, keyOf(step), ask); // only a described node has items
@@ -268,6 +287,121 @@ export class Walk {
         // It may be a promise. Nobody reads it, and its failure must not stop the process.
         void Promise.resolve(found).catch(() => undefined);
         throw found === undefined ? this.noMethod(name) : notAMethod(name);
+    }
+
+    // ── In front of an effect ───────────────────────────────────────────────────────────────────
+
+    /**
+     * Returns the effect when the guard lets it pass. After an answer that was waited for, that is what the question
+     * was about: the arguments and the value are copies from before it, and the place is checked again.
+     */
+    private async guarded(guard: IGuard, effect: IEffect, last: boolean, ask?: IRemoteAsk): Promise<IEffect> {
+        const { action, name, member } = effect;
+        // Nobody is asked about a method that is not there.
+        if (action === "call" && member?.kind === "method" && !this.open
+            && typeof readMember(this.current, this.descriptor, name!, ask) !== "function") throw this.noMethod(name!);
+        const sensitive = isSensitive(action, member);
+        if (!guard.meet({ sensitive, last, describe: () => this.describe(effect) })) return effect;
+
+        const kept: IEffect = {
+            ...effect,
+            ...(effect.args ? { args: copyData(effect.args) as unknown[] } : {}),
+            value: copyData(effect.value),
+        };
+        const request = this.describe(kept);
+        const items = await this.readRemotePositions();
+        try {
+            await guard.decide?.(request);
+            await this.checkAgain(kept, request, items);
+        } catch (error) {
+            // What ran before it cannot be taken back, and a repeated request would run it again.
+            if (!(error instanceof PathError) || this.taken === 0) throw error;
+            const ran = formatPath(this.path.slice(0, this.taken));
+            throw new PathError(`${sentence(error.message)} The path up to "${ran}" has run already.`, error.reason, error.hint);
+        }
+        return kept;
+    }
+
+    private describe({ action, step, name, member, args, value }: IEffect): IApprovalRequest {
+        const { descriptor } = this;
+        const target = name === undefined ? step : memberStep(name);
+        const anchor = this.anchor();
+        const origin = descriptor?.origin ?? (remoteReader(descriptor) ? "remote" : undefined);
+        return approvalRequest({
+            action,
+            path: formatPath([...this.path, target]),
+            ...(anchor ? { canonicalPath: joinChildPath(anchor.path, formatPath([target])) } : {}),
+            positional: !anchor || anchor.positional || isPosition(target),
+            ...(descriptor ? { kind: descriptor.kind } : {}),
+            ...(member ? { member } : {}),
+            ...(origin ? { origin } : {}),
+            ...(args ? { args } : {}),
+            value,
+        });
+    }
+
+    /**
+     * Throws unless the approved effect is still the one that was described. While a user thinks, a node may be
+     * closed, restricted or replaced, a member may change, and the items of a list may move.
+     */
+    private async checkAgain(effect: IEffect, request: IApprovalRequest, items: string): Promise<void> {
+        await this.walkAgain(request);
+        const now = await this.readRemotePositions().catch(() => undefined);
+        if (now !== items) {
+            throw outdated(request, "an item on its path changed, moved or went away",
+                "Read the list again. Name the item by its key if the list takes one, as in list[\"id\"]; a new request is a new question.");
+        }
+        this.described = undefined;
+        const member = effect.name === undefined ? undefined : await this.declared(effect.name);
+        // Nothing waits from here on.
+        this.described = undefined;
+        for (const value of this.values) {
+            const restricted = getAiVision(value)?.restricted?.();
+            if (restricted) throw new PathError(restricted, "restricted");
+        }
+        if (!isSameRequest(request, this.describe({ ...effect, member }))) throw outdated(request, "it changed in the app");
+    }
+
+    /**
+     * Follows the path once more and compares the nodes with the ones it led to before. The effect stays with those: they
+     * are what was approved. Steps that must not be taken twice are left out.
+     */
+    private async walkAgain(request: IApprovalRequest): Promise<void> {
+        const again = new Walk(this.values[this.taken], { open: true });
+        for (const [offset, step] of this.path.slice(this.taken).entries()) {
+            const at = this.taken + offset + 1;
+            const here = `"${formatPath(this.path.slice(0, at))}"`;
+            const held = this.values[at];
+            const parent = again.branch();
+            try {
+                await again.follow([step]);
+            } catch (error) {
+                if (error instanceof PathError && error.reason !== "restricted") throw outdated(request, `${here} went away`);
+                throw error;
+            }
+            // Of data in between, only the nodes in it matter.
+            if (!getAiVision(held) && !getAiVision(again.current) && at < this.path.length) continue;
+            let same = isSameNode(held, again.current);
+            if (same === undefined) {
+                // Many apps make a new object for each access. Then two in a row differ as well, and no more can be told.
+                await parent.follow([step]);
+                same = parent.current !== again.current;
+            }
+            if (!same) throw outdated(request, `${here} became another object`);
+        }
+    }
+
+    /**
+     * What a read shows of each remote item on the path that is named by its number, as text. This side holds no
+     * object for it: the remote looks the number up when the request arrives.
+     */
+    private async readRemotePositions(): Promise<string> {
+        const shown: string[] = [];
+        for (const [at, step] of this.path.entries()) {
+            const remote = isPosition(step) ? remoteReader(getAiVision(this.values[at + 1])) : undefined;
+            if (remote) shown.push(JSON.stringify((await remote.summarize({ into: [], maxLength: DEFAULT_MAX_LENGTH })).value) ?? "");
+        }
+        return shown.join("\n");
     }
 
     // ── Names ───────────────────────────────────────────────────────────────────────────────────
@@ -286,6 +420,7 @@ export class Walk {
         const suggestion = suggestMember(descriptor, name);
         throw new PathError(
             `"${name}" is not a member of ${descriptor.kind}.${suggestion ? ` Did you mean ${suggestion}?` : ""}`,
+            "unknown-member",
             suggestion ? "none" : "members",
         );
     }
@@ -349,6 +484,14 @@ export class Walk {
             into.push(keyOf(following));
         }
         return { into, maxLength: this.maxLength, call: step.type === "call" };
+    }
+
+    /** Whether a member, or an item when there is no name, of this remote node is a node too. */
+    private isRemoteNode(name: string | undefined): boolean {
+        const shape = remoteReader(this.descriptor)?.shape;
+        if (name === undefined) return !!shape?.item;
+        const member = shape?.members.find(candidate => candidate.name === name);
+        return !!member && (!!member.node || !!member.indexable);
     }
 
     /**
@@ -415,27 +558,44 @@ export class Walk {
         const isItem = typeof key === "number" || this.descriptor;
         const what = `No ${isItem ? "item" : "property"} ${JSON.stringify(key)} in ${this.here}.`;
         const why = reason ?? (this.descriptor || this.isOpen() ? "" : noEntryReason(this.current, key));
-        return new PathError(why ? `${what} ${why}` : what);
+        return new PathError(why ? `${what} ${why}` : what, "no-item");
     }
 
     private notInData(step: Step): PathError {
         if (step.type !== "call") return this.noEntry(keyOf(step));
-        return new PathError(`"${step.name}" was not called: ${this.here} is ${kindOfData(this.current)}, and a path calls only the methods that a node declares.`);
+        return new PathError(`"${step.name}" was not called: ${this.here} is ${kindOfData(this.current)}, and a path calls only the methods that a node declares.`, "not-callable");
     }
 
     private noMethod(name: string): PathError {
-        if (!this.descriptor) return this.noEntry(name, "Nothing was called.");
-        return new PathError(`"${name}" cannot be called: ${this.descriptor.kind} lists it, but has no such method now. Nothing was called.`, "members");
+        if (!this.descriptor) return new PathError(this.noEntry(name, "Nothing was called.").message, "not-callable");
+        return new PathError(`"${name}" cannot be called: ${this.descriptor.kind} lists it, but has no such method now. Nothing was called.`, "not-callable", "members");
     }
 }
 
 function notAMethod(name: string): PathError {
-    return new PathError(`"${name}" is a property, not a method — drop the "()".`, "members");
+    return new PathError(`"${name}" is a property, not a method — drop the "()".`, "not-callable", "members");
 }
 
 /** The step to a member: its name after a dot when it can be written there, else in brackets. */
 function memberStep(name: string): Step {
     return IDENTIFIER.test(name) ? { type: "member", name } : { type: "index", key: name };
+}
+
+/** An item named by its place in a list, where another one may be tomorrow. */
+function isPosition(step: Step): boolean {
+    return step.type === "index" && typeof step.key === "number";
+}
+
+/** Whether two values of one place are the same node; `undefined` when nothing about them says so. */
+function isSameNode(held: unknown, now: unknown): boolean | undefined {
+    if (held === now) return true;
+    const before = getAiVision(held);
+    const after = getAiVision(now);
+    if (before?.kind !== after?.kind || typeof held !== typeof now) return false;
+    const [shape, newShape] = [remoteReader(before)?.shape, remoteReader(after)?.shape];
+    if (shape || newShape) return shape === newShape || JSON.stringify(shape) === JSON.stringify(newShape);
+    const [identity, newIdentity] = [before?.identity?.(), after?.identity?.()];
+    return identity === undefined && newIdentity === undefined ? undefined : identity === newIdentity;
 }
 
 function keyOf(step: Step): DataKey {

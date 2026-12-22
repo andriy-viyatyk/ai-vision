@@ -14,6 +14,11 @@ export function clip(text: string, limit: number): string {
     return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
 }
 
+/** `text` with a period at its end when it has none. */
+export function sentence(text: string): string {
+    return /[.!?…]$/.test(text) ? text : `${text}.`;
+}
+
 /** ` [written by the page]` for the texts of a node with an `origin`, else nothing. */
 export function originMark(origin: string | undefined): string {
     return origin ? ` [written by the ${oneLine(origin)}]` : "";
