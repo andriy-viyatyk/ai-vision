@@ -87,7 +87,7 @@ export interface IGuard {
 }
 
 /** Reading a `node` is safe by declaration; its `caution` is about what its members do. */
-export function isSensitive(action: CallAction, member: IAiMember | undefined): boolean {
+export function isSensitive(action: CallAction, member: { readonly caution?: string; readonly node?: unknown } | undefined): boolean {
     return action !== "read" || (!!member?.caution && !member.node);
 }
 

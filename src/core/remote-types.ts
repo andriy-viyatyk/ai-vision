@@ -3,6 +3,8 @@ import type { IAiElementDeclaration, IAiMember, IAiMemberGroup } from "./types.j
 export interface IAiVisionShape {
     readonly schemaVersion: number;
     readonly root: IAiNodeShape;
+    /** The remote answers `IAiRemoteRequest.nodes`. A host that leaves this out gets no `node` in an answer. Added in 2.0. */
+    readonly nodes?: boolean;
 }
 
 export interface IAiNodeShape {
@@ -20,7 +22,7 @@ export interface IAiNodeShape {
     readonly elements?: readonly IAiElementShape[];
     readonly indexable?: boolean;
     readonly hasChildren?: boolean;
-    /** Shape of one indexed item, when this node is indexable and the item is a described node. */
+    /** Shape of the first indexed item, when it is a described node. The others may differ (`IAiVisionShape.nodes`). */
     readonly item?: IAiNodeShape;
 }
 
@@ -29,11 +31,9 @@ export interface IAiElementShape extends IAiElementDeclaration {
     readonly view?: string;
 }
 
-export interface IAiMemberShape extends Pick<IAiMember, "name" | "kind" | "summary" | "signature" | "caution" | "writable" | "hidden" | "help" | "group"> {
-    readonly indexable?: boolean;
-    readonly timeoutMs?: number;
+export interface IAiMemberShape extends Omit<IAiMember, "node"> {
     readonly node?: IAiNodeShape;
-    /** Shape of one indexed item, when this member is indexable and the item is a described node. */
+    /** As `IAiNodeShape.item`, when this member is indexable and has no `node`. */
     readonly item?: IAiNodeShape;
 }
 
@@ -55,6 +55,11 @@ export interface IAiRemoteRequest {
      * answers with the whole value.
      */
     readonly into?: readonly (string | number)[];
+    /**
+     * `ai:get`: the host can go on from a node. When the value, or one on the way along `into`, is a described node, the
+     * answer is its shape (`node`) and not what a read of it shows. Added in 2.0.
+     */
+    readonly nodes?: boolean;
     readonly args?: readonly unknown[];
     readonly value?: unknown;
     readonly maxLength?: number;
@@ -76,6 +81,11 @@ export type IAiRemoteResponse =
         readonly into?: number;
         /** In place of `result`, when a key of `into` does not exist: what is there instead. Added in 2.0. */
         readonly missing?: string;
+        /**
+         * Answers `nodes`. A shape, in place of `result`: the value of `path`, after the first `into` keys, is this node.
+         * `null`: there is no node, and the rest of the answer is as without `nodes`. Added in 2.0.
+         */
+        readonly node?: IAiNodeShape | null;
         readonly truncated?: boolean;
         readonly totalLength?: number;
         readonly shown?: number;

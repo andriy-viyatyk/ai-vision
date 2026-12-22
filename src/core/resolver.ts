@@ -4,6 +4,7 @@ import { errCode, errMessage, PathError } from "./errors.js";
 import type { CallErrorReason } from "./errors.js";
 import { buildErrorHint, buildHint, IHint } from "./hint.js";
 import { formatPath } from "./path-parser.js";
+import { isMemberListSeen } from "./types.js";
 import { carryOut, planRequest } from "./request.js";
 import { lengthLimit } from "./result-shaper.js";
 import type { IShapedResult } from "./result-shaper.js";
@@ -71,9 +72,8 @@ export interface ICallResult {
 }
 
 /**
- * Per-session memory of which kinds' member lists the agent has already received. It also holds
- * one `$group:<key>` entry (`memberGroupSeenKey`) per shared member group printed in full; a host
- * that rebuilds the set across processes records `hint.kind` and every `hint.groups` entry.
+ * Per-session memory of the member lists that the agent has received. A host that rebuilds the set, for example
+ * in another process, adds every entry of `hint.seen`.
  */
 export type SeenKinds = Set<string>;
 
@@ -176,6 +176,8 @@ function errorFields(error: unknown): Pick<ICallResult, "error" | "reason" | "co
     };
 }
 
+type HintBuilder = (...args: Parameters<typeof buildHint>) => Promise<IHint | undefined>;
+
 /**
  * The hint about the node where the walk is, recorded in the session set once it is built. A hint is an
  * extra: when code of the app fails while it is built, the answer goes out without it and `warning` says so.
@@ -193,10 +195,15 @@ class Hints {
 
     async forError(error: PathError): Promise<{ readonly hint?: IHint }> {
         if (error.hint === "none" && this.mode !== "always") return {};
-        return this.build(error.hint === "node" ? buildHint : buildErrorHint);
+        if (error.hint === "node") return this.build(buildHint);
+        return this.build(async (path, descriptor, includeMembers, relative, seen) => {
+            // The message alone says what is wrong with a call; the names would not help.
+            if (!includeMembers && error.reason === "not-callable") return undefined;
+            return buildErrorHint(path, descriptor, includeMembers, relative, seen, error.reason === "not-writable" ? "writable" : "all");
+        });
     }
 
-    private async build(builder: typeof buildHint): Promise<{ readonly hint?: IHint; readonly warning?: string }> {
+    private async build(builder: HintBuilder): Promise<{ readonly hint?: IHint; readonly warning?: string }> {
         if (this.mode === "never") return {};
         try {
             const { descriptor } = this.walk;
@@ -207,14 +214,12 @@ class Hints {
             const hint = await builder(
                 path ?? "",
                 descriptor,
-                always || !this.seenKinds.has(descriptor.kind),
+                always || !isMemberListSeen(this.seenKinds, descriptor),
                 path === undefined,
                 always ? undefined : this.seenKinds, // "always" prints every shared member group in full
             );
-            // Hosts that keep the set themselves record the same two from `IHint`.
-            this.seenKinds.add(descriptor.kind);
-            for (const key of hint.groups ?? []) this.seenKinds.add(key);
-            return { hint };
+            for (const entry of hint?.seen ?? []) this.seenKinds.add(entry);
+            return hint ? { hint } : {};
         } catch (error) {
             return { warning: `The hint for this node could not be built: ${errMessage(error)}` };
         }

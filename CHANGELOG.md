@@ -25,6 +25,8 @@ What changes, and how to upgrade:
 - An async `index()` that finds nothing is `No item …`, like a synchronous one; it was `null`.
 - **`helpSearch` never calls a method and never reads a member with a `caution` that is not a `node`.** It ran a child that is listed with a call (`.find("x")`) to search behind it. The
   child is still a result.
+- **`validateCallArguments` types an optional argument as `T | undefined`.** It was `T`, so the compiler allowed `title.length` on an argument that was not
+  given. *Upgrade:* handle `undefined` where the compiler says so. An empty list of choices refuses every value; it accepted any.
 
 New:
 
@@ -34,6 +36,22 @@ New:
   runs. Without the option nothing changes. See "Approval" in the README.
 - `classifyCall(root, request)` says before a call whether it would only read, call or assign, and with which member, without running it.
 - `reason` on every error of the library itself: `invalid-path`, `unknown-member`, `no-item`, `not-writable`, `restricted`, `denied` and others.
+- **A wrong name is answered with the right ones, also the second time.** When the session has the member list, the hint is one line of names (or of the
+  `writable` ones, after a refused assignment) in place of the summary of the node.
+- **Member lists are remembered by their content.** Two nodes of one `kind` with different members, such as the models of two pages that are both called `App`,
+  hid each other's list in hints and in `helpSearch`. *Hosts that rebuild the session set:* add every entry of the new `hint.seen`; with only `hint.kind` it
+  works as before.
+- **`helpSearch` says when it is not complete.** A node that fails is skipped (it failed the whole search), and each node is searched once, so links to a parent do not use up the
+  limit of 300 nodes. When something was left out, one more entry with `origin: "note"` names the paths.
+- **A node that is not in the shape of a remote is a node all the same:** items of different kinds in one list, items of a list that was empty or has an async `index()`,
+  a node inside plain data. Their members, hints and methods work as in a local model. It needs this version on both sides; no `refresh()` is needed then. New optional
+  fields: `nodes` in the shape and the request, `node` in the answer.
+- **`expose()` always ends.** A model that wraps its nodes anew at each access (`node.parent`, `node.next`) hung the page. A shape has at most 500 nodes in 16 levels, and
+  a node with an `identity()` is recognized.
+- `null` skips an optional argument in `validateCallArguments`, for every type.
+- `timeoutMs` and `indexable` are fields of `IAiMember`.
+- `$help()` and `$describe()` work, a member may be called `$helper`, and `pages['id']` is answered with the correct spelling. The `overview` of a node that a method returned is not in its
+  hint any more, as for every node but the root.
 - `assign(name, value)` on a descriptor: takes every assignment to a `writable` member, may be async, and throws to refuse.
 - One walk for `resolveCall`, `expose` and `helpSearch`. The same path gives the same answer in each: async properties in the middle of a path work
   in a remote, `map.key`, `map["key"]` and `set[0]` work locally, and arrays and maps with a descriptor have their items without `index()`.

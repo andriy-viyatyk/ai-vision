@@ -1,9 +1,10 @@
-﻿import { joinChildPath, parsePath } from "./path-parser.js";
+﻿import { joinChildPath, parsePath, PathSyntaxError } from "./path-parser.js";
 import { formatMember } from "./hint.js";
 import { oneLine, originMark } from "./text.js";
 import { READ_ONLY_GUARD } from "./approval.js";
-import { visibleMembers } from "./types.js";
+import { memberListSeenKey, visibleMembers } from "./types.js";
 import type { IAiChild, IAiVisionDescriptor } from "./types.js";
+import { PathError } from "./errors.js";
 import { splitPath, Walk } from "./walk.js";
 
 /**
@@ -13,9 +14,13 @@ import { splitPath, Walk } from "./walk.js";
  * so the walk is side-effect free by construction: it visits only what a node declared safe. It never calls: a child
  * that is listed with a call (`.find("x")`) is a result, but the search does not look behind it.
  * Results are ranked by query coverage, exact-word matches, hit origin, then concrete instance path.
+ *
+ * A node that fails costs only itself, and a tree that is too large is searched in part. In both cases the
+ * last entry of the answer says which paths were left out, because an agent takes an empty list for "there is no such thing".
  */
 
-export type IHelpSearchOrigin = "member" | "kind-summary" | "element" | "help-text" | "child-entry";
+/** `note` is not a hit: it is the last entry when a part of the tree was not searched, and `matchedLine` says which. */
+export type IHelpSearchOrigin = "member" | "kind-summary" | "element" | "help-text" | "child-entry" | "note";
 
 export interface IHelpSearchHit {
     path: string;
@@ -37,8 +42,12 @@ interface MatchScore {
     exactTokens: number;
 }
 
+/** Nodes that are searched, how far below the root, and how many places are looked at to find them. */
 const MAX_NODES = 300;
 const MAX_DEPTH = 5;
+const MAX_STEPS = 1_000;
+/** Paths that the note about an incomplete search names. */
+const MAX_NOTED_PATHS = 3;
 
 const STOP_WORDS = new Set((
     "a about above after again against all am an and any are as at be because been before " +
@@ -58,83 +67,147 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
     // Keep short all-stop-word searches useful (for example, searching for "to").
     const queryTokens = substantiveTokens.length > 0 ? substantiveTokens : allQueryTokens;
     const candidates: SearchCandidate[] = [];
-    const seenKinds = new Set<string>();
-    const queue: Array<{ walk: Walk; path: string; depth: number }> = [{ walk: new Walk(root, { guard: READ_ONLY_GUARD }), path: "", depth: 0 }];
-    let visited = 0;
-    let traversalOrder = 0;
-
-    while (queue.length && visited < MAX_NODES) {
-        const { walk, path, depth } = queue.shift()!;
-        const { descriptor } = walk;
-        if (!descriptor) continue;
-        visited++;
-
-        // Kind-level lines only once per kind - a member match on Page reads the same for every page.
-        if (!seenKinds.has(descriptor.kind)) {
-            seenKinds.add(descriptor.kind);
-            collectKindHits(path, descriptor, queryTokens, candidates, () => traversalOrder++);
-        }
-
-        if (depth >= MAX_DEPTH || descriptor.restricted?.()) continue;
-        for (const member of visibleMembers(descriptor.members)) {
-            // `node: true` is the author's statement that *reading* this property is safe; a
-            // `caution` on it describes what its members do (fs writes), not the read itself.
-            if (member.kind !== "property" || member.node !== true) continue;
-            const next = await stepTo(walk, `.${member.name}`);
-            if (next) queue.push({ walk: next, path: joinChildPath(path, `.${member.name}`), depth: depth + 1 });
-        }
-        const children = await descriptor.children?.() ?? [];
-        for (const child of children) {
-            const childPath = joinChildPath(path, child.segment);
-            const childLine = `${childPath} - ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
-            addCandidate(childLine, queryTokens, {
-                path: childPath,
-                kind: child.kind,
-                matchedLine: childLine + originMark(descriptor.origin),
-                origin: "child-entry",
-            }, candidates, () => traversalOrder++);
-            if (child.restricted) continue;
-            const next = await stepTo(walk, child.segment, children);
-            if (next) queue.push({ walk: next, path: childPath, depth: depth + 1 });
-        }
-    }
+    const collect: Collect = (text, hit) => addCandidate(text, queryTokens, hit, candidates);
+    const { failed, beyond } = await searchTree(root, collect);
 
     candidates.sort(compareCandidates);
     const boundedLimit = Number.isFinite(limit) ? Math.max(1, limit) : 20;
-    return dedupe(candidates).slice(0, boundedLimit).map(candidate => candidate.hit);
+    const hits = dedupe(candidates).slice(0, boundedLimit).map(candidate => candidate.hit);
+    const note = incompleteNote(failed, beyond);
+    return note ? [...hits, note] : hits;
 }
 
-function collectKindHits(
-    path: string,
-    descriptor: IAiVisionDescriptor,
-    queryTokens: string[],
-    candidates: SearchCandidate[],
-    nextOrder: () => number,
-): void {
+type Collect = (searchableText: string, hit: IHelpSearchHit) => void;
+
+/** A place that the search still has to look at. */
+interface Place {
+    readonly path: string;
+    readonly depth: number;
+    /** `undefined` when it is not a node. */
+    enter(): Promise<Walk | undefined>;
+}
+
+/** Gives the texts of every node that it reaches to `collect`, nearest nodes first. Returns the paths it left out. */
+async function searchTree(root: unknown, collect: Collect): Promise<{ readonly failed: string[]; readonly beyond: string[] }> {
+    const failed: string[] = [];
+    const beyond: string[] = [];
+    const visited = new Set<unknown>();
+    const collected = new Set<string>();
+    let nodes = 0;
+    // Nobody reads the values on the way, so a remote need not send them.
+    const start = new Walk(root, { guard: READ_ONLY_GUARD, maxLength: 1 });
+    const queue: Place[] = [{ path: "", depth: 0, enter: async () => start }];
+
+    for (let at = 0; at < queue.length; at++) {
+        const { path, depth, enter } = queue[at];
+        if (at >= MAX_STEPS) {
+            beyond.push(...queue.slice(at).map(place => place.path));
+            break;
+        }
+        try {
+            const walk = await enter();
+            const descriptor = walk?.descriptor;
+            if (!walk || !descriptor || !isNew(walk.current, descriptor, visited)) continue;
+            if (depth > MAX_DEPTH || nodes >= MAX_NODES) {
+                if (hasUnknownText(descriptor, collected)) beyond.push(path);
+                continue;
+            }
+            nodes++;
+            collectNode(path, descriptor, collected, collect);
+            if (descriptor.restricted?.()) continue;
+            for (const member of visibleMembers(descriptor.members)) {
+                // `node: true` is the author's statement that *reading* this property is safe; a
+                // `caution` on it describes what its members do (fs writes), not the read itself.
+                if (member.kind !== "property" || member.node !== true) continue;
+                queue.push({ path: joinChildPath(path, `.${member.name}`), depth: depth + 1, enter: () => stepTo(walk, `.${member.name}`) });
+            }
+            const children = await descriptor.children?.() ?? [];
+            for (const child of children) {
+                const childPath = joinChildPath(path, child.segment);
+                const childLine = `${childPath} - ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
+                collect(childLine, {
+                    path: childPath,
+                    kind: child.kind,
+                    matchedLine: childLine + originMark(descriptor.origin),
+                    origin: "child-entry",
+                });
+                if (!child.restricted) queue.push({ path: childPath, depth: depth + 1, enter: () => stepTo(walk, child.segment, children) });
+            }
+        } catch {
+            failed.push(path); // what it gave before stays, and so do the nodes below it that are known
+        }
+    }
+    return { failed, beyond };
+}
+
+/**
+ * False for a node that was searched already under another path: the same object, or a new wrapper with the same
+ * `identity()`. A link from each child to its parent would use up the search otherwise.
+ */
+function isNew(node: unknown, descriptor: IAiVisionDescriptor, visited: Set<unknown>): boolean {
+    const identity = descriptor.identity?.();
+    const keys = [node, ...(identity === undefined ? [] : [`${descriptor.kind} ${identity}`])];
+    const isKnown = keys.some(key => visited.has(key));
+    for (const key of keys) visited.add(key);
+    return !isKnown;
+}
+
+/** False for the 301st item of a list of simple items: all that a search finds in it was collected from the others. */
+function hasUnknownText(descriptor: IAiVisionDescriptor, collected: ReadonlySet<string>): boolean {
+    return !collected.has(memberListSeenKey(descriptor))
+        || !!descriptor.children
+        || visibleMembers(descriptor.members).some(member => member.node === true);
+}
+
+function incompleteNote(failed: readonly string[], beyond: readonly string[]): IHelpSearchHit | undefined {
+    const parts = [
+        failed.length ? `Failed: ${pathList(failed)}.` : "",
+        beyond.length ? `Too many or too deep: ${pathList(beyond)}.` : "",
+    ].filter(Boolean);
+    if (parts.length === 0) return undefined;
+    const path = joinChildPath((failed[0] ?? beyond[0]) || "", "$help");
+    return { path, kind: "note", matchedLine: `Not everything was searched. ${parts.join(" ")} Look there yourself, first with "${path}".`, origin: "note" };
+}
+
+function pathList(paths: readonly string[]): string {
+    const rest = paths.length - MAX_NOTED_PATHS;
+    return paths.slice(0, MAX_NOTED_PATHS).map(path => path || "(root)").join(", ") + (rest > 0 ? ` and ${rest} more` : "");
+}
+
+/**
+ * The texts of one node. A text that all nodes of a kind share is collected once: a member match on Page reads the
+ * same for every page.
+ */
+function collectNode(path: string, descriptor: IAiVisionDescriptor, collected: Set<string>, collectHit: Collect): void {
     const written = originMark(descriptor.origin);
+    const isFirst = (key: string): boolean => !collected.has(key) && !!collected.add(key);
+    const collect: Collect = (text, hit) => {
+        if (isFirst(JSON.stringify([descriptor.kind, written, hit.origin, text]))) collectHit(text, hit);
+    };
     const nodeLine = `${oneLine(descriptor.kind)} - ${oneLine(descriptor.summary)}`;
-    addCandidate(nodeLine, queryTokens, {
-        path: path || "(root)", kind: descriptor.kind, matchedLine: nodeLine + written, origin: "kind-summary",
-    }, candidates, nextOrder);
+    // An app may put the title of a document into the summary. The entry in the list of children has it already.
+    if (isFirst(memberListSeenKey(descriptor))) {
+        collect(nodeLine, { path: path || "(root)", kind: descriptor.kind, matchedLine: nodeLine + written, origin: "kind-summary" });
+    }
 
     for (const member of visibleMembers(descriptor.members)) {
         const line = formatMember(member).trim();
-        addCandidate(`${member.name} ${line}`, queryTokens, {
+        collect(`${member.name} ${line}`, {
             path: joinChildPath(path, member.kind === "method" ? `${member.name}()` : member.name),
             kind: descriptor.kind,
             matchedLine: line + written,
             origin: "member",
-        }, candidates, nextOrder);
+        });
         // A member's own help is indexed like a node's help: per line, in the lowest origin tier,
         // pointing at the `$help` path that shows it.
         for (const helpLine of member.help?.split("\n") ?? []) {
             if (!helpLine.trim()) continue;
-            addCandidate(`${member.name} ${helpLine}`, queryTokens, {
+            collect(`${member.name} ${helpLine}`, {
                 path: `${joinChildPath(path, member.name)}.$help`,
                 kind: descriptor.kind,
                 matchedLine: helpLine.trim() + written,
                 origin: "help-text",
-            }, candidates, nextOrder);
+            });
         }
     }
 
@@ -146,24 +219,24 @@ function collectKindHits(
         const line = element.where === undefined
             ? `element "${element.name}" - ${element.purpose}`
             : `element "${element.name}" - ${element.purpose}; where: ${element.where}`;
-        addCandidate(matchedText, queryTokens, {
+        collect(matchedText, {
             path: joinChildPath(path, "elements"),
             kind: descriptor.kind,
             matchedLine: `${line} Show it to the user with ${joinChildPath(path, `highlight("${element.name}")`)}.${written}`,
             origin: "element",
-        }, candidates, nextOrder);
+        });
     }
 
     const help = typeof descriptor.help === "function" ? descriptor.help() : descriptor.help;
     if (help) {
         for (const line of help.split("\n")) {
             if (!line.trim()) continue;
-            addCandidate(line, queryTokens, {
+            collect(line, {
                 path: path ? `${path}.$help` : "$help",
                 kind: descriptor.kind,
                 matchedLine: line.trim() + written,
                 origin: "help-text",
-            }, candidates, nextOrder);
+            });
         }
     }
 }
@@ -173,11 +246,10 @@ function addCandidate(
     queryTokens: string[],
     hit: IHelpSearchHit,
     candidates: SearchCandidate[],
-    nextOrder: () => number,
 ): void {
     const score = scoreMatch(searchableText, queryTokens);
     if (!score) return;
-    candidates.push({ hit, ...score, traversalOrder: nextOrder() });
+    candidates.push({ hit, ...score, traversalOrder: candidates.length });
 }
 
 function scoreMatch(text: string, queryTokens: string[]): MatchScore | undefined {
@@ -225,7 +297,6 @@ function originRank(origin: IHelpSearchOrigin | undefined): number {
             return 2;
         case "child-entry":
             return 1;
-        case "help-text":
         default:
             return 0;
     }
@@ -233,7 +304,8 @@ function originRank(origin: IHelpSearchOrigin | undefined): number {
 
 /**
  * Follows a member or a child segment from a node, by the rules of any path. `undefined` when it does
- * not lead to a node, or only through something that an approval hook would be asked about.
+ * not lead to a node, or only through something that an approval hook would be asked about. Throws when code of the
+ * app or a remote fails.
  * @param listed the children of the node, when the segment is one of them.
  */
 async function stepTo(from: Walk, segment: string, listed?: readonly IAiChild[]): Promise<Walk | undefined> {
@@ -243,8 +315,9 @@ async function stepTo(from: Walk, segment: string, listed?: readonly IAiChild[])
         const walk = from.branch(listed);
         await walk.follow(steps);
         return walk.descriptor && walk;
-    } catch {
-        return undefined;
+    } catch (error) {
+        if (error instanceof PathError || error instanceof PathSyntaxError) return undefined;
+        throw error;
     }
 }
 

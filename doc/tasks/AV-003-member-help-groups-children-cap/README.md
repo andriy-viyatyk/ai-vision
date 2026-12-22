@@ -1,6 +1,6 @@
 # AV-003: Member help, shared member groups and a live-children cap (1.6.0)
 
-**Status:** Implemented in the working tree, not released. Release target 1.6.0.
+**Status:** Released in 1.6.0, 2026-12-06.
 
 ## Goal
 

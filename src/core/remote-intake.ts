@@ -11,7 +11,7 @@ import type {
     IAiVisionShape,
 } from "./remote-types.js";
 import { clip, oneLine } from "./text.js";
-import { MEMBER_GROUP_SEEN_PREFIX } from "./types.js";
+import { MEMBER_GROUP_SEEN_PREFIX, MEMBER_LIST_SEEN_PREFIX } from "./types.js";
 import type { IAiChild, IAiMemberGroup } from "./types.js";
 
 /**
@@ -100,7 +100,7 @@ export function parseRemoteShape(value: unknown, onWarning: Warn = () => undefin
         return undefined;
     }
     const root = new ShapeParser(onWarning).node(value.root, 1);
-    return root && { schemaVersion: value.schemaVersion, root };
+    return root && { schemaVersion: value.schemaVersion, root, ...optional("nodes", value.nodes === true ? true : undefined) };
 }
 
 class ShapeParser {
@@ -234,10 +234,10 @@ class ShapeParser {
     }
 }
 
-/** A kind enters the session set, where `$group:` entries mean a printed member group. */
+/** A kind enters the session set, where these prefixes mean a member group or list that was printed. */
 function nodeKind(value: unknown): string | undefined {
     const kind = line(value, REMOTE_LIMITS.kind);
-    return kind?.startsWith(MEMBER_GROUP_SEEN_PREFIX) ? undefined : kind;
+    return kind?.startsWith(MEMBER_GROUP_SEEN_PREFIX) || kind?.startsWith(MEMBER_LIST_SEEN_PREFIX) ? undefined : kind;
 }
 
 function memberGroups(raw: readonly unknown[]): IAiMemberGroup[] {
@@ -255,10 +255,13 @@ function childrenLimit(value: unknown): number | null | undefined {
 // ── Answer ──────────────────────────────────────────────────────────────────────────────────────
 
 /** A checked answer to one request; anything that is not an answer becomes a failed one. */
-export function parseRemoteResponse(value: unknown): IAiRemoteResponse {
+export function parseRemoteResponse(value: unknown, onWarning: Warn = () => undefined): IAiRemoteResponse {
     if (isRecord(value) && value.ok === true) {
+        const node = value.node === undefined || value.node === null ? value.node : new ShapeParser(onWarning).node(value.node, 1);
+        if (value.node && !node) return { ok: false, error: "The remote model described a node that cannot be used." };
         return {
             ok: true,
+            ...optional("node", node),
             ...("result" in value ? { result: asRemoteData(value.result) } : {}),
             ...optional("into", count(value.into)),
             ...optional("missing", line(value.missing, REMOTE_LIMITS.error)),

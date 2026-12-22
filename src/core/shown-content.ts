@@ -1,13 +1,13 @@
 import { errMessage } from "./errors.js";
 import { findNearNames, formatSuggestions } from "./member-suggestion.js";
 import type { DataKey } from "./remote-data.js";
-import { clip, oneLine } from "./text.js";
+import { nameList } from "./text.js";
 import { getAiVision } from "./types.js";
 import { binarySize, isDate, isError, isMap, isPlainObject, isSet } from "./value-kind.js";
 
-/** Longest list of names in a message, longest name in it, and how many names a wrong one is compared with. */
+/** Longest list of names in a message; the longest wrong name that is compared with others, and with how many. */
 const MAX_NAMES_TEXT = 300;
-const MAX_NAME_TEXT = 60;
+const MAX_COMPARED_NAME = 60;
 const MAX_COMPARED_NAMES = 1_000;
 
 /**
@@ -106,8 +106,8 @@ export function noEntryReason(data: unknown, key: DataKey): string {
     if (!keys) return `It has ${total} ${total === 1 ? "item" : "items"}.`;
     const name = String(key);
     if (keys.includes(name)) return "It is a function in plain data; a path reads data only.";
-    const near = name.length <= MAX_NAME_TEXT ? findNearNames(name, keys.slice(0, MAX_COMPARED_NAMES)) : [];
-    return near.length ? `Did you mean ${formatSuggestions(near)}?` : `It has: ${listOf(keys)}.`;
+    const near = name.length <= MAX_COMPARED_NAME ? findNearNames(name, keys.slice(0, MAX_COMPARED_NAMES)) : [];
+    return near.length ? `Did you mean ${formatSuggestions(near)}?` : `It has: ${nameList(keys, MAX_NAMES_TEXT)}.`;
 }
 
 /** What an undescribed value is, in a sentence: `plain data`, `an undescribed Db`. */
@@ -118,20 +118,6 @@ export function kindOfData(data: unknown): string {
     const content = contentOf(data);
     if (typeof content === "string") return "a date";
     return content.standIn ? `an undescribed ${String(content.at(0))}` : "plain data";
-}
-
-/** The first names, and how many more there are. */
-function listOf(names: readonly string[]): string {
-    const shown: string[] = [];
-    let room = MAX_NAMES_TEXT;
-    for (const name of names) {
-        const text = clip(oneLine(name), MAX_NAME_TEXT);
-        room -= text.length + 2;
-        if (room < 0) break;
-        shown.push(text);
-    }
-    const rest = names.length - shown.length;
-    return shown.join(", ") + (rest > 0 ? ` and ${rest} more` : "");
 }
 
 /** The value itself, or the summary that stands for a described node. */

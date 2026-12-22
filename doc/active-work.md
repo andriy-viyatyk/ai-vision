@@ -11,6 +11,8 @@ Tasks for the ai-vision library. Each task is a folder `tasks/AV-NNN-short-name/
 - [ ] [AV-007: One walk, only declared members (2.0.0)](tasks/AV-007-one-walk/README.md)
 - [ ] [AV-001: Approval hook — per-path approval for agent calls](tasks/AV-001-approval-hook/README.md) — the library part (2.0.0). Part 2,
   the use in an app, is not decided
+- [ ] [AV-008: Text for weak models](tasks/AV-008-text-for-weak-models/README.md)
+- [ ] [AV-010: Limits of `expose`](tasks/AV-010-expose-limits/README.md)
 
 ## Planned
 

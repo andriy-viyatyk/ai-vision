@@ -6,7 +6,7 @@
  *
  * Two halves per node:
  * - the *kind-level* shape (`kind`, `summary`, `members`, `help`) — the same for every instance,
- *   cheap, and deduplicated per MCP session by `kind`;
+ *   cheap, and sent once per agent session;
  * - the *instance-level* shape (`children()`, `restricted()`, `index()`, `summarize()`) — what
  *   exists under this node right now. The object enumerates it itself and is responsible for doing
  *   so without side effects; the resolver never probes getters it was not asked for.
@@ -50,6 +50,12 @@ export interface IAiMember {
      * to this descriptor's `members` and resolves like any other.
      */
     readonly group?: string;
+    /** In a model behind `expose`: the value has items, and a host may ask for `<path>.<member>[key]`. Not needed
+     *  when the value is a `node`, which says so itself. */
+    readonly indexable?: boolean;
+    /** In a model behind `expose`: how long the host should wait for this member, in milliseconds. The host decides
+     *  (`resolveTimeout`). */
+    readonly timeoutMs?: number;
 }
 
 /** A shared member group: the header printed above the group's member lines. */
@@ -72,6 +78,38 @@ export const MEMBER_GROUP_SEEN_PREFIX = "$group:";
 /** The seen-set entry for a member group key: `$group:<key>`. */
 export function memberGroupSeenKey(key: string): string {
     return MEMBER_GROUP_SEEN_PREFIX + key;
+}
+
+/** Prefix of the per-session seen-set entries that record a printed member list, by its content. */
+export const MEMBER_LIST_SEEN_PREFIX = "$members:";
+
+/**
+ * The seen-set entry for a node's member list: `$members:<kind>#<hash>`. Two nodes share it when they have the same
+ * kind and author and an agent would use their members in the same way: the same names, signatures and marks. The
+ * summaries do not count, because some apps put a state in them.
+ */
+export function memberListSeenKey({ kind, origin, members }: IAiVisionDescriptor): string {
+    const content = visibleMembers(members).map(member =>
+        [member.name, member.kind, member.signature ?? "", !!member.writable, !!member.caution]);
+    return `${MEMBER_LIST_SEEN_PREFIX}${kind}#${shortHash(JSON.stringify([origin ?? "", content]))}`;
+}
+
+/**
+ * True when the session has this member list. A host that rebuilds its set from `IHint.kind` alone has only the kind
+ * in it: then every node of that kind counts as seen.
+ */
+export function isMemberListSeen(seen: ReadonlySet<string>, descriptor: IAiVisionDescriptor): boolean {
+    if (seen.has(memberListSeenKey(descriptor))) return true;
+    if (!seen.has(descriptor.kind)) return false;
+    const ofKind = `${MEMBER_LIST_SEEN_PREFIX}${descriptor.kind}#`;
+    return ![...seen].some(entry => entry.startsWith(ofKind));
+}
+
+/** FNV-1a, 32 bits: enough to tell the few lists of one kind apart, and the same in every process. */
+function shortHash(text: string): string {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193);
+    return (hash >>> 0).toString(36);
 }
 
 /** The members discovery shows: every member except `hidden` ones. */
@@ -111,7 +149,8 @@ export interface IAiChild {
 }
 
 export interface IAiVisionDescriptor {
-    /** Stable type name — the hint-dedupe key. E.g. "Page", "Pages", "GridEditor". */
+    /** Stable type name, e.g. "Page", "GridEditor". The member list is sent once per session for a kind; again
+     *  only for a node of this kind with other members (`memberListSeenKey`). */
     readonly kind: string;
     /** One sentence shown wherever this node is listed. */
     readonly summary: string;

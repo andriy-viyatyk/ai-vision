@@ -14,6 +14,20 @@ export function clip(text: string, limit: number): string {
     return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
 }
 
+/** Names in a row, each on one line and at most 60 characters: as many as fit in `room`, then how many more there are. */
+export function nameList(names: readonly string[], room: number): string {
+    const shown: string[] = [];
+    let left = room;
+    for (const name of names) {
+        const text = clip(oneLine(name), 60);
+        left -= text.length + 2;
+        if (left < 0 && shown.length > 0) break;
+        shown.push(text);
+    }
+    const rest = names.length - shown.length;
+    return shown.join(", ") + (rest > 0 ? ` and ${rest} more` : "");
+}
+
 /** `text` with a period at its end when it has none. */
 export function sentence(text: string): string {
     return /[.!?…]$/.test(text) ? text : `${text}.`;

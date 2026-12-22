@@ -86,11 +86,16 @@ export interface IRemoteAsk {
     readonly maxLength: number;
     /** The path calls the member. It matters for a live child, which the shape does not list. */
     readonly call?: boolean;
+    /** The `kind` that the list of children gives for the item. Items of one kind are then taken to have one shape, so
+     *  that a search does not ask for each. */
+    readonly listedKind?: string;
+    /** Only what a read shows is wanted, also of a node. */
+    readonly asValue?: boolean;
 }
 
 export class RemoteAnswer {
     constructor(
-        /** Marked as data (`asRemoteData`). */
+        /** Marked as data (`asRemoteData`), or a proxy node when the keys led to one. */
         readonly value: unknown,
         /** How many keys of `IRemoteAsk.into` the remote followed; `value` is what it found there. */
         readonly followed: number,
@@ -120,6 +125,8 @@ export function describeCut(flags: ICutFlags): string {
 export interface IRemoteReader {
     /** What the remote declared for the node and everything below it. */
     readonly shape: IAiNodeShape;
+    /** The remote says so when a value that is read turns out to be a node (`IAiVisionShape.nodes`). */
+    readonly findsNodes: boolean;
     provide(name: string, ask: IRemoteAsk): { value: unknown } | undefined;
     index(key: DataKey, ask: IRemoteAsk): unknown;
     summarize(ask: IRemoteAsk): Promise<RemoteAnswer>;

@@ -13,9 +13,9 @@ inside Persephone use the `remote` and `dom` entry points to publish their own m
 
 | Path | What |
 |---|---|
-| `src/core/` | Package root export (`ai-vision`): path parser, the walk along a path (`walk.ts`, shared with `expose` and `helpSearch`), resolver (`resolveCall`), approval hook and `classifyCall`, result shaping (`maxLength`, image records), the answer as text (`formatCallResult`), hints, `helpSearch`, argument validation, events, remote proxy, remote intake (what a host accepts from a remote) and types. `version.generated.ts` is **generated** from `package.json` |
+| `src/core/` | Package root export (`ai-vision`). One owner per rule: `walk.ts` (what a path reaches; shared by `resolveCall`, `expose` and `helpSearch`), `node-access.ts` (reading, calling and assigning one member), `shown-content.ts` (what a read shows of plain data), `result-shaper.ts` (`maxLength`), `hint.ts` (texts about a node), `types.ts` (descriptor, and what a session has seen), `approval.ts` (the hook), `remote-proxy.ts` (host side of a remote), `remote-intake.ts` (what a host accepts from a remote). `version.generated.ts` is **generated** from `package.json` |
 | `src/dom/` | `ai-vision/dom`: UI elements and highlight. `highlight-source.generated.ts` is **generated** by `scripts/generate-highlight-source.mjs` from `ui-highlight.js` — edit the source, not the generated file |
-| `src/remote/` | `ai-vision/remote`: `expose()` — publish a model from another context (board iframe, web page) |
+| `src/remote/` | `ai-vision/remote`: `expose()` — publish a model from another context (board iframe, web page); `shape-writer.ts` describes it for the host |
 | `scripts/` | Build helpers: version and highlight-source generation, asset copy, clean |
 | `examples/demo-page/` | A standalone demo page |
 | `doc/` | Task tracking: [doc/active-work.md](doc/active-work.md) and `doc/tasks/` (see below). Not published to npm |

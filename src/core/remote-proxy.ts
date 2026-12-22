@@ -1,6 +1,8 @@
+import { getAiVision } from "./types.js";
 import type { IAiChild, IAiMember, IAiVisible, IAiVisionDescriptor } from "./types.js";
+import { isSensitive } from "./approval.js";
 import { assertRemoteName } from "./node-access.js";
-import { registerRemoteReader, RemoteAnswer, setChildrenTotal } from "./remote-data.js";
+import { registerRemoteReader, RemoteAnswer, remoteReader, setChildrenTotal } from "./remote-data.js";
 import type { DataKey, ICutFlags, IRemoteAsk } from "./remote-data.js";
 import { parseChildren, parseRemoteResponse, parseRemoteShape } from "./remote-intake.js";
 import type {
@@ -47,6 +49,9 @@ export const STALE_REMOTE_SHAPE_MESSAGE = "The remote model's shape changed sinc
  * What a request does is always in its `action` and `path`: one member, by its full path from the
  * root. Steps inside a member's value travel apart, in `into`, and can only read. So a host that
  * decides by action and path sees every member that is read, written or called.
+ *
+ * The shape says which members are nodes. A value that turns out to be one, such as an item of another kind or a node
+ * inside plain data, comes back as the shape of that node (`IAiRemoteRequest.nodes`), and the walk goes on there.
  */
 export function createRemoteProxy(
     shape: IAiVisionShape,
@@ -59,6 +64,7 @@ export function createRemoteProxy(
     const parsed = parseRemoteShape(shape, message => problems.push(message));
     if (!parsed) throw new Error(`This remote model cannot be used. ${problems.join(" ")}`);
     problems.forEach(onWarning);
+    const findsNodes = parsed.nodes === true;
     return buildNode(parsed.root, "", undefined, undefined);
 
     function buildNode(
@@ -73,10 +79,11 @@ export function createRemoteProxy(
 
         const provide = (name: string, ask?: IRemoteAsk): { value: unknown } | undefined =>
             provideMember(name, path, nodeShape, ask);
+        const listedItems = new Map<string, IAiNodeShape | undefined>();
         const index = (key: DataKey, ask?: IRemoteAsk): unknown =>
-            buildIndexed(nodeShape, path, key, declaredTimeoutMs, ask);
+            buildIndexed(nodeShape, path, key, declaredTimeoutMs, ask, listedItems);
         const summarize = (ask?: IRemoteAsk): Promise<unknown> =>
-            read({ action: "ai:get", path, ...timeout(declaredTimeoutMs) }, ask);
+            read({ action: "ai:get", path, ...timeout(declaredTimeoutMs) }, ask && { ...ask, asValue: true });
 
         const descriptor: IAiVisionDescriptor = {
             kind: nodeShape.kind,
@@ -101,6 +108,7 @@ export function createRemoteProxy(
         };
         registerRemoteReader(descriptor, {
             shape: nodeShape,
+            findsNodes,
             provide,
             index,
             summarize: ask => summarize(ask) as Promise<RemoteAnswer>,
@@ -162,7 +170,9 @@ export function createRemoteProxy(
         if (member.kind === "method") {
             return { value: (...args: unknown[]) => read({ action: "ai:invoke", path: memberPath, args, ...timeoutMs }, ask) };
         }
-        return { value: read({ action: "ai:get", path: memberPath, ...timeoutMs }, ask) };
+        // Each request for a node below it would read the member again, and that is not free.
+        const once = isSensitive("read", member);
+        return { value: read({ action: "ai:get", path: memberPath, ...timeoutMs }, ask && once ? { ...ask, asValue: true } : ask) };
     }
 
     function buildIndexed(
@@ -171,17 +181,35 @@ export function createRemoteProxy(
         key: DataKey,
         declaredTimeoutMs: number | undefined,
         ask: IRemoteAsk | undefined,
+        listedItems: Map<string, IAiNodeShape | undefined>,
     ): unknown {
         assertRemoteName(key);
         const itemPath = appendIndex(path, key);
-        if (nodeShape.item) return buildNode(nodeShape.item, itemPath, undefined, declaredTimeoutMs);
-        return read({ action: "ai:get", path: itemPath, ...timeout(declaredTimeoutMs) }, ask);
+        const node = (shape: IAiNodeShape): IAiVisible => buildNode(shape, itemPath, undefined, declaredTimeoutMs);
+        const base: IAiRemoteRequest = { action: "ai:get", path: itemPath, ...timeout(declaredTimeoutMs) };
+        if (!ask || !findsNodes) return nodeShape.item ? node(nodeShape.item) : read(base, ask);
+
+        // The shape of the first item is known, but another one may be of another kind.
+        const kind = ask.listedKind;
+        if (kind !== undefined && listedItems.has(kind)) {
+            const known = listedItems.get(kind);
+            return known && node(known);
+        }
+        return read(base, ask, nodeShape.item).then(item => {
+            const shape = remoteReader(getAiVision(item))?.shape;
+            if (kind !== undefined) listedItems.set(kind, shape);
+            return item;
+        });
     }
 
     // ── Requests ────────────────────────────────────────────────────────────────────────────────
 
-    /** One value. The walk passes `ask` and gets a `RemoteAnswer`; without it the plain value. */
-    async function read(base: IAiRemoteRequest, ask: IRemoteAsk | undefined): Promise<unknown> {
+    /**
+     * One value. The walk passes `ask` and gets a `RemoteAnswer`, or a node when the remote says that the value is one;
+     * without it the plain value.
+     * @param expected the shape for an answer that does not say whether the value is a node.
+     */
+    async function read(base: IAiRemoteRequest, ask: IRemoteAsk | undefined, expected?: IAiNodeShape): Promise<unknown> {
         if (!ask) return (await request(base)).result;
 
         // A host may put the answer to `ai:elements` together from several views, so it stays a
@@ -189,19 +217,27 @@ export function createRemoteProxy(
         const followable = base.action === "ai:get" || base.action === "ai:invoke";
         const into = followable ? ask.into : [];
         const maxLength = wireLength(followable ? ask.maxLength : Math.max(ask.maxLength, DEFAULT_MAX_LENGTH));
+        const nodes = findsNodes && base.action === "ai:get" && base.path !== "" && !ask.asValue;
         const response = await request({
             ...base,
             ...(into.length ? { into } : {}),
+            ...(nodes ? { nodes } : {}),
             ...(maxLength !== undefined ? { maxLength } : {}),
         });
         const followed = Math.min(response.into ?? 0, into.length);
+        const node = nodes ? response.node ?? (response.node === undefined ? expected : undefined) : undefined;
+        if (node) {
+            const path = into.slice(0, response.node ? followed : 0).reduce<string>(appendDataKey, base.path);
+            const reached = buildNode(node, path, undefined, base.timeoutMs);
+            return response.node && followed > 0 ? new RemoteAnswer(reached, followed, undefined, {}) : reached;
+        }
         const lifted = liftMoreItems(response.result);
         // `ai:get` may run again. Its keys then go into the path itself, which every remote answers,
         // so each of them is checked: the remote, not this host, walks them.
         const reread = base.action !== "ai:get" ? undefined : (keys: readonly DataKey[]) => {
             for (const key of keys) assertRemoteName(key);
             const path = [...into.slice(0, followed), ...keys].reduce<string>(appendDataKey, base.path);
-            return read({ ...base, path }, { into: [], maxLength: ask.maxLength }) as Promise<RemoteAnswer>;
+            return read({ ...base, path }, { into: [], maxLength: ask.maxLength, asValue: true }) as Promise<RemoteAnswer>;
         };
         // A remote of 1.7 follows the keys too, but gives no reason.
         const missing = response.into !== undefined && followed < into.length ? response.missing ?? "" : undefined;
@@ -223,7 +259,7 @@ export function createRemoteProxy(
         const validation = await options.revalidate?.();
         if (validation === false) throw new Error(STALE_REMOTE_SHAPE_MESSAGE);
         if (typeof validation === "string" && validation) throw new Error(validation);
-        const response = parseRemoteResponse(await send(message));
+        const response = parseRemoteResponse(await send(message), onWarning);
         if (response.ok) return response;
         throw response.code
             ? Object.assign(new Error(response.error), { code: response.code })
@@ -232,7 +268,7 @@ export function createRemoteProxy(
 }
 
 function describeMember(member: IAiMemberShape): IAiMember {
-    const { node, item: _item, indexable: _indexable, timeoutMs: _timeoutMs, ...fields } = member;
+    const { node, item: _item, ...fields } = member;
     return { ...fields, ...(node ? { node: true } : {}) };
 }
 

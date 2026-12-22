@@ -20,10 +20,13 @@ export interface ArgumentRule<T = unknown> {
     readonly name: string;
     readonly usage: string;
     readonly required?: boolean;
+    /** Treat `null` like an argument that was not given: JSON has no other way to skip one. Default: only when the
+     *  argument is optional. A `null` among `choices` is a value. */
     readonly nullIsMissing?: boolean;
     readonly type?: ArgumentType;
     readonly minimum?: number;
     readonly elementType?: ArgumentType;
+    /** The values that are accepted. When the list is empty, none is. */
     readonly choices?: ChoiceProvider;
     readonly expectedType?: ArgumentType;
     readonly validValuesPath?: string;
@@ -46,40 +49,45 @@ type ValidatedArguments<Rules extends readonly ArgumentRule<unknown>[]> = {
 };
 
 interface RuleOptions {
+    /** Default `true`. An optional argument is `undefined` when it is not given or `null`. */
     readonly required?: boolean;
 }
+
+/** The type of an argument under these options: `undefined` is part of it unless the argument is required. */
+type Given<T, Options extends RuleOptions> = Options extends { readonly required: true }
+    ? T
+    : "required" extends keyof Options ? T | undefined : T;
 
 interface ChoiceRuleOptions extends RuleOptions {
     readonly expectedType?: ArgumentType;
     readonly validValuesPath?: string;
 }
 
-export function stringRule(
+export function stringRule<const Options extends RuleOptions = { required: true }>(
     name: string,
     usage: string,
-    options: RuleOptions = {},
-): ArgumentRule<string> {
+    options?: Options,
+): ArgumentRule<Given<string, Options>> {
     return {
         name,
         usage,
         type: "string",
-        required: options.required ?? true,
-        nullIsMissing: options.required ?? true,
+        required: options?.required ?? true,
+        nullIsMissing: true,
     };
 }
 
-export function numberRule(
+export function numberRule<const Options extends RuleOptions & { readonly minimum?: number } = { required: true }>(
     name: string,
     usage: string,
-    options: RuleOptions & { readonly minimum?: number } = {},
-): ArgumentRule<number> {
+    options?: Options,
+): ArgumentRule<Given<number, Options>> {
     return {
         name,
         usage,
         type: "number",
-        required: options.required ?? true,
-        nullIsMissing: false,
-        ...(options.minimum !== undefined ? { minimum: options.minimum } : {}),
+        required: options?.required ?? true,
+        ...(options?.minimum !== undefined ? { minimum: options.minimum } : {}),
     };
 }
 
@@ -90,38 +98,36 @@ export function valueRule(
     return { name, usage, required: true, nullIsMissing: false };
 }
 
-export function choiceRule<T>(
+export function choiceRule<T, const Options extends ChoiceRuleOptions = { required: true }>(
     name: string,
     choices: readonly T[] | (() => readonly T[]),
     usage: string,
-    options: ChoiceRuleOptions = {},
-): ArgumentRule<T> {
+    options?: Options,
+): ArgumentRule<Given<T, Options>> {
     return {
         name,
         usage,
-        required: options.required ?? true,
-        nullIsMissing: false,
+        required: options?.required ?? true,
         choices,
-        ...(options.expectedType !== undefined ? { expectedType: options.expectedType } : {}),
-        ...(options.validValuesPath !== undefined ? { validValuesPath: options.validValuesPath } : {}),
+        ...(options?.expectedType !== undefined ? { expectedType: options.expectedType } : {}),
+        ...(options?.validValuesPath !== undefined ? { validValuesPath: options.validValuesPath } : {}),
     };
 }
 
-export function arrayOfChoicesRule<T>(
+export function arrayOfChoicesRule<T, const Options extends ChoiceRuleOptions = { required: true }>(
     name: string,
     choices: readonly T[] | (() => readonly T[]),
     usage: string,
-    options: ChoiceRuleOptions = {},
-): ArgumentRule<T[]> {
+    options?: Options,
+): ArgumentRule<Given<T[], Options>> {
     return {
         name,
         usage,
-        required: options.required ?? true,
+        required: options?.required ?? true,
         type: "array",
-        nullIsMissing: false,
-        elementType: options.expectedType ?? "string",
+        elementType: options?.expectedType ?? "string",
         choices,
-        ...(options.validValuesPath !== undefined ? { validValuesPath: options.validValuesPath } : {}),
+        ...(options?.validValuesPath !== undefined ? { validValuesPath: options.validValuesPath } : {}),
     };
 }
 
@@ -141,10 +147,13 @@ export function validateCallArguments<const Rules extends readonly ArgumentRule<
         );
     }
 
+    const given: unknown[] = [];
     for (let index = 0; index < rules.length; index++) {
         const rule = rules[index];
         const value = args[index];
-        if (value === undefined || (rule.nullIsMissing && value === null)) {
+        const isMissing = value === undefined || (value === null && isNullMissing(rule));
+        given.push(isMissing ? undefined : value);
+        if (isMissing) {
             if (rule.required !== false) {
                 throw new ArgumentValidationError(
                     `Argument "${rule.name}" for ${callName} is required; received `
@@ -190,7 +199,7 @@ export function validateCallArguments<const Rules extends readonly ArgumentRule<
 
         const choices = rule.choices ? getChoices(rule.choices) : undefined;
         const choiceValues = choices && Array.isArray(value) && rule.elementType ? value : [value];
-        const invalidChoiceIndex = choices?.length
+        const invalidChoiceIndex = choices
             ? choiceValues.findIndex(choiceValue => !choices.some(choice => choice === choiceValue))
             : -1;
         if (choices && invalidChoiceIndex !== -1) {
@@ -198,17 +207,23 @@ export function validateCallArguments<const Rules extends readonly ArgumentRule<
             const invalidRule = Array.isArray(value) && rule.elementType
                 ? { ...rule, name: `${rule.name}[${invalidChoiceIndex}]` }
                 : rule;
-            const validValues = formatChoices(choices, rule.validValuesPath);
             throw invalidArgument(
                 callName,
                 invalidRule,
                 invalidValue,
-                `expected one of the current ${rule.valueLabel ?? rule.name} values; valid values: ${validValues}`,
+                choices.length === 0
+                    ? `the list of valid ${rule.valueLabel ?? rule.name} values is empty now`
+                    : `expected one of the current ${rule.valueLabel ?? rule.name} values; valid values: ${formatChoices(choices, rule.validValuesPath)}`,
             );
         }
     }
 
-    return rules.map((_, index) => args[index]) as ValidatedArguments<Rules>;
+    return given as ValidatedArguments<Rules>;
+}
+
+function isNullMissing(rule: ArgumentRule<unknown>): boolean {
+    return (rule.nullIsMissing ?? rule.required === false)
+        && !(rule.choices && getChoices(rule.choices).includes(null));
 }
 
 /** Format a non-fatal warning for supplying arguments to a property read. */

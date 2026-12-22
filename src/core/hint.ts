@@ -5,16 +5,20 @@ import {
     IAiMemberGroup,
     IAiVisionDescriptor,
     memberGroupSeenKey,
+    memberListSeenKey,
     visibleMembers,
 } from "./types.js";
 import { callAdvice } from "./node-access.js";
 import { joinChildPath } from "./path-parser.js";
 import { childrenTotal } from "./remote-data.js";
-import { oneLine, originMark } from "./text.js";
+import { nameList, oneLine, originMark } from "./text.js";
+
+/** Longest line of member names in an error hint, about 250 tokens. */
+const MAX_NAMES_TEXT = 1_000;
 
 /**
  * Hint text for a node. Two parts, matching the descriptor's two halves:
- * the kind-level member list (deduped per session by the caller) and the instance-level children
+ * the member list (deduped per session by the caller) and the instance-level children
  * list (always shown, because it is what exists right now).
  */
 
@@ -22,12 +26,12 @@ export interface IHint {
     kind: string;
     text: string;
     /**
-     * Seen-set entries (`memberGroupSeenKey(key)`, i.e. `$group:<key>`) for the shared member
-     * groups this hint printed in full. A host that keeps its own per-session seen set adds these
-     * next to `kind`, so a later kind with the same group prints it as one compact line.
-     * `resolveCall` adds them to the set it was given by itself. Absent when no group was printed
-     * in full.
+     * Everything this hint adds to the session's seen set: the kind, its member list (`memberListSeenKey`) and the
+     * member groups that were printed in full (`memberGroupSeenKey`). `resolveCall` adds them to the set it was given.
+     * A host that rebuilds the set, for example in another process, adds these. Absent when no member list was printed.
      */
+    seen?: readonly string[];
+    /** Only the member groups in `seen`. A host written for 1.6 adds `kind` and these. */
     groups?: readonly string[];
 }
 
@@ -194,16 +198,12 @@ export function buildMemberHelp(memberPath: string, member: IAiMember): string {
     return parts.join("\n\n");
 }
 
-function withGroups(hint: IHint, fullGroups: readonly string[]): IHint {
-    return fullGroups.length ? { ...hint, groups: fullGroups } : hint;
-}
-
 /**
  * Build the hint returned alongside a result.
- * @param includeMembers false once the session has already seen this kind's member list.
+ * @param includeMembers false once the session has this member list (`isMemberListSeen`).
  * @param seen the session's seen set, read only: shared member groups already in it print as one
- *   compact line. Omit it (as for `hints: "always"`) to print every group in full. The groups
- *   printed in full are reported in `IHint.groups`; the caller records them.
+ *   compact line. Omit it (as for `hints: "always"`) to print every group in full. The caller
+ *   records `IHint.seen`.
  */
 export async function buildHint(
     path: string,
@@ -221,46 +221,67 @@ export async function buildHint(
         ? formatRelativeChildren(children, cap)
         : formatChildren(path, children, cap);
     if (childrenText) parts.push(childrenText);
-    if (path === "" && descriptor.overview) parts.push(descriptor.overview);
-    let fullGroups: readonly string[] = [];
-    if (includeMembers) {
-        const list = renderMembers(descriptor.members, {
-            groups: descriptor.groups,
-            seen,
-            helpPath: relativeChildren ? undefined : path,
-        });
-        fullGroups = list.fullGroups;
-        if (list.text) parts.push(list.text);
-        if (!relativeChildren) {
-            parts.push(`Details: call with path "${path ? `${path}.$help` : "$help"}".`);
-        }
-    }
-    return withGroups({ kind: descriptor.kind, text: parts.join("\n") }, fullGroups);
+    if (path === "" && !relativeChildren && descriptor.overview) parts.push(descriptor.overview);
+    if (!includeMembers) return { kind: descriptor.kind, text: parts.join("\n") };
+    const { text, fullGroups } = renderMembers(descriptor.members, {
+        groups: descriptor.groups,
+        seen,
+        helpPath: relativeChildren ? undefined : path,
+    });
+    if (text) parts.push(text);
+    if (!relativeChildren) parts.push(detailsLine(path));
+    return {
+        kind: descriptor.kind,
+        text: parts.join("\n"),
+        seen: [descriptor.kind, memberListSeenKey(descriptor), ...fullGroups],
+        ...(fullGroups.length ? { groups: fullGroups } : {}),
+    };
 }
 
-/** Build the compact hint used when a forced resolver error has already emitted this kind's members. */
+function detailsLine(path: string): string {
+    return `Details: call with path "${path ? `${path}.$help` : "$help"}".`;
+}
+
+/**
+ * The hint next to an error about a name. When the session has the member list already, only what the agent needs to
+ * correct the name: the names, or the ones that can be assigned.
+ */
 export async function buildErrorHint(
     path: string,
     descriptor: IAiVisionDescriptor,
     includeMembers: boolean,
     relativeChildren = false,
     seen?: ReadonlySet<string>,
+    names: "all" | "writable" = "all",
 ): Promise<IHint> {
     if (includeMembers) return buildHint(path, descriptor, true, relativeChildren, seen);
-    if (relativeChildren) {
-        const childrenText = formatRelativeChildren(await descriptor.children?.() ?? [], childrenCapOf(descriptor));
-        return {
-            kind: descriptor.kind,
-            text: [
-                headline(descriptor),
-                childrenText,
-            ].filter(Boolean).join("\n"),
-        };
-    }
+    const line = names === "all" ? await memberNames(descriptor) : writableNames(descriptor);
     return {
         kind: descriptor.kind,
-        text: `${headline(descriptor)}\nDetails: call with path "${path ? `${path}.$help` : "$help"}".`,
+        text: relativeChildren ? line : `${line}\n${detailsLine(path)}`,
     };
+}
+
+/** `Members of Page: title, close(), editor`: what a path can name on the node, in one line. */
+async function memberNames(descriptor: IAiVisionDescriptor): Promise<string> {
+    const names = visibleMembers(descriptor.members).map(member => member.kind === "method" ? `${member.name}()` : member.name);
+    for (const { segment } of await descriptor.children?.() ?? []) {
+        const [, name, call] = /^\.([\w$]+)(\()?/.exec(segment) ?? [];
+        if (name) names.push(call ? `${name}()` : name);
+    }
+    const unique = [...new Set(names)];
+    return unique.length ? `Members of ${ownerOf(descriptor)}: ${nameList(unique, MAX_NAMES_TEXT)}` : `${ownerOf(descriptor)} has no members.`;
+}
+
+function writableNames(descriptor: IAiVisionDescriptor): string {
+    const names = visibleMembers(descriptor.members).filter(member => member.writable).map(member => member.name);
+    return names.length
+        ? `Writable members of ${ownerOf(descriptor)}: ${nameList(names, MAX_NAMES_TEXT)}`
+        : `No member of ${ownerOf(descriptor)} is writable.`;
+}
+
+function ownerOf(descriptor: IAiVisionDescriptor): string {
+    return `${oneLine(descriptor.kind)}${originMark(descriptor.origin)}`;
 }
 
 /**

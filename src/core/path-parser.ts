@@ -1,8 +1,10 @@
+import { clip } from "./text.js";
+
 /**
  * The `call` path grammar:
  *
  *   path     := "" | ( segment | item+ ) ( "." segment )*
- *   segment  := identifier suffix* | "$help" | "$describe"
+ *   segment  := identifier suffix* | "$help" | "$describe" (the last segment; "()" after it is ignored)
  *   item     := "[" json-index "]"
  *   suffix   := "[" json-index "]" | "(" json-args ")"
  *
@@ -29,7 +31,7 @@ export class PathSyntaxError extends Error {
     }
 }
 
-const TERMINAL_SEGMENTS = [["$help", "help"], ["$describe", "describe"]] as const;
+const TERMINAL_SEGMENTS: ReadonlyMap<string, "help" | "describe"> = new Map([["$help", "help"], ["$describe", "describe"]]);
 
 const IDENTIFIER_START = /[A-Za-z_$]/;
 const IDENTIFIER_PART = /[A-Za-z0-9_$]/;
@@ -50,6 +52,13 @@ function bracketHintForInvalidMember(
     const prefix = formatPath(precedingSegments);
     if (!prefix) return undefined;
     return `If this was intended as one member name, use ${prefix}[${JSON.stringify(member)}]${source.slice(memberEnd)}.`;
+}
+
+/** For `pages['id']` and `pages[id]`. */
+function quoteAdvice(inner: string): string | undefined {
+    const [, quoted, bare] = /^\s*(?:'(.*)'|([\w-]+))\s*$/.exec(inner) ?? [];
+    const text = quoted ?? (bare && Number.isNaN(Number(bare)) ? bare : undefined);
+    return text === undefined ? undefined : `A string needs double quotes: [${JSON.stringify(clip(text, 80))}]`;
 }
 
 export function parsePath(path: string): PathSegment[] {
@@ -113,18 +122,18 @@ class PathParser {
 
     private parseSegment(segments: PathSegment[]): void {
         const start = this.position;
+        const name = this.readIdentifier(segments);
         // `$help` renders the node's descriptor as prose, `$describe` returns the same descriptor
         // as data. Both are terminal: they describe where the walk stopped, so nothing follows.
-        for (const [keyword, type] of TERMINAL_SEGMENTS) {
-            if (!this.source.startsWith(keyword, start)) continue;
-            this.position += keyword.length;
+        const terminal = TERMINAL_SEGMENTS.get(name);
+        if (terminal) {
+            if (/^\(\s*\)$/.test(this.source.slice(this.position))) this.position = this.source.length;
             if (this.position < this.source.length) {
-                throw new PathSyntaxError(`"${keyword}" must be the last segment`, this.position);
+                throw new PathSyntaxError(`"${name}" takes no arguments and must be the last segment`, this.position);
             }
-            segments.push({ type } as PathSegment);
+            segments.push({ type: terminal });
             return;
         }
-        const name = this.readIdentifier(segments);
         const found = this.source[this.position];
         if (found !== undefined && found !== "." && found !== "(" && found !== "[") {
             throw new PathSyntaxError(
@@ -173,11 +182,11 @@ class PathParser {
         try {
             key = JSON.parse(inner);
         } catch {
-            throw new PathSyntaxError(`Index must be an integer or a JSON string, found "${inner}"`, start + 1);
+            // Not JSON: the refusal below says how to write it.
         }
         if (typeof key === "number" && Number.isInteger(key)) return key;
         if (typeof key === "string") return key;
-        throw new PathSyntaxError(`Index must be an integer or a JSON string, found "${inner}"`, start + 1);
+        throw new PathSyntaxError(`Index must be an integer or a JSON string, found "${clip(inner, 80)}"`, start + 1, quoteAdvice(inner));
     }
 
     private readArguments(): unknown[] {
@@ -190,6 +199,7 @@ class PathParser {
             throw new PathSyntaxError(
                 "Arguments must be comma-separated JSON literals; pass complex values in the \"args\" parameter instead",
                 start + 1,
+                inner.includes("'") ? "JSON strings have double quotes" : undefined,
             );
         }
     }

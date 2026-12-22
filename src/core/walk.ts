@@ -1,6 +1,6 @@
 import { approvalRequest, copyData, isSameRequest, isSensitive, outdated } from "./approval.js";
 import type { CallAction, IApprovalRequest, IGuard } from "./approval.js";
-import { PathError } from "./errors.js";
+import { errMessage, PathError } from "./errors.js";
 import { buildDescription, buildHelp, buildMemberHelp } from "./hint.js";
 import { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
 import { assignMember, callAdvice, IDENTIFIER, isObject, isRemoteName, readItem, readMember } from "./node-access.js";
@@ -153,6 +153,11 @@ export class Walk {
         return undefined;
     }
 
+    /** The values on the way here, the current one included. */
+    get passed(): readonly unknown[] {
+        return this.values;
+    }
+
     /** Another walk that starts at the current value, under the same rules. */
     branch(listed?: readonly IAiChild[]): Walk {
         void this.descriptor; // it decides about `open`
@@ -203,7 +208,7 @@ export class Walk {
 
         const name = step.type === "index" ? await this.memberInBrackets(step.key) : step.name;
         const ask = this.askFor(step, next);
-        const last = !more && (next.length === 0 || (next.length === ask?.into.length && !this.isRemoteNode(name)));
+        const last = !more && (next.length === 0 || (next.length === ask?.into.length && !this.mayBeRemoteNode(step, name)));
         if (name === undefined) {
             const item = await this.perform({ action: "read", step }, last, ask);
             if (item === undefined) throw this.noEntry(keyOf(step));
@@ -255,16 +260,15 @@ export class Walk {
         this.member = as.member;
         this.method = as.method;
         this.place = as.place;
-        if (step.type === "call" || (!as.method && isSensitive("read", as.member))) this.taken = this.path.length;
-        if (!(reached instanceof RemoteAnswer)) {
-            this.values.push(reached);
-            return 1;
-        }
-        const { followed, missing, value } = reached;
+        const answer = reached instanceof RemoteAnswer ? reached : undefined;
+        const followed = answer?.followed ?? 0;
         this.path.push(...next.slice(0, followed));
-        this.values.push(...new Array<undefined>(followed), value);
+        this.values.push(...new Array<undefined>(followed), answer ? answer.value : reached);
+        if (step.type === "call" || (!as.method && isSensitive("read", as.member))) this.taken = this.path.length;
+        if (!answer) return 1;
+        const { missing } = answer;
         if (followed > 0) this.member = undefined;
-        this.place = { answer: reached, inside: [] };
+        this.place = this.descriptor ? undefined : { answer, inside: [] };
         if (missing !== undefined) throw this.noEntry(keyOf(next[followed]), missing);
         return 1 + followed;
     }
@@ -368,23 +372,30 @@ export class Walk {
      */
     private async walkAgain(request: IApprovalRequest): Promise<void> {
         const again = new Walk(this.values[this.taken], { open: true });
+        let steps: Step[] = [];
         for (const [offset, step] of this.path.slice(this.taken).entries()) {
             const at = this.taken + offset + 1;
             const here = `"${formatPath(this.path.slice(0, at))}"`;
             const held = this.values[at];
+            steps.push(step);
+            // Only the remote was at this value, on the way to one that it sent.
+            if (held === undefined && at < this.path.length) continue;
+            const together = steps;
+            steps = [];
             const parent = again.branch();
             try {
-                await again.follow([step]);
+                await again.follow(together);
             } catch (error) {
-                if (error instanceof PathError && error.reason !== "restricted") throw outdated(request, `${here} went away`);
-                throw error;
+                if (error instanceof PathError) throw error.reason === "restricted" ? error : outdated(request, `${here} went away`);
+                // A remote says in its own words that an item is gone.
+                throw remoteReader(parent.descriptor) ? outdated(request, `${here} could not be read any more (${errMessage(error)})`) : error;
             }
             // Of data in between, only the nodes in it matter.
             if (!getAiVision(held) && !getAiVision(again.current) && at < this.path.length) continue;
             let same = isSameNode(held, again.current);
             if (same === undefined) {
                 // Many apps make a new object for each access. Then two in a row differ as well, and no more can be told.
-                await parent.follow([step]);
+                await parent.follow(together);
                 same = parent.current !== again.current;
             }
             if (!same) throw outdated(request, `${here} became another object`);
@@ -392,14 +403,18 @@ export class Walk {
     }
 
     /**
-     * What a read shows of each remote item on the path that is named by its number, as text. This side holds no
-     * object for it: the remote looks the number up when the request arrives.
+     * What a read shows of each remote node on the path that is reached by the number of an item, as text. This side
+     * holds no object for it: the remote looks the number up when the request arrives.
      */
     private async readRemotePositions(): Promise<string> {
         const shown: string[] = [];
+        let positional = false;
         for (const [at, step] of this.path.entries()) {
-            const remote = isPosition(step) ? remoteReader(getAiVision(this.values[at + 1])) : undefined;
-            if (remote) shown.push(JSON.stringify((await remote.summarize({ into: [], maxLength: DEFAULT_MAX_LENGTH })).value) ?? "");
+            positional ||= isPosition(step);
+            const remote = positional ? remoteReader(getAiVision(this.values[at + 1])) : undefined;
+            if (!remote) continue;
+            positional = false;
+            shown.push(JSON.stringify((await remote.summarize({ into: [], maxLength: DEFAULT_MAX_LENGTH })).value) ?? "");
         }
         return shown.join("\n");
     }
@@ -483,24 +498,29 @@ export class Walk {
             if (following.type === "call" || !isRemoteName(keyOf(following))) break;
             into.push(keyOf(following));
         }
-        return { into, maxLength: this.maxLength, call: step.type === "call" };
+        const listed = this.path.length === 0 ? this.listed?.find(child => child.segment === formatPath([step])) : undefined;
+        return { into, maxLength: this.maxLength, call: step.type === "call", ...(listed ? { listedKind: listed.kind } : {}) };
     }
 
-    /** Whether a member, or an item when there is no name, of this remote node is a node too. */
-    private isRemoteNode(name: string | undefined): boolean {
-        const shape = remoteReader(this.descriptor)?.shape;
-        if (name === undefined) return !!shape?.item;
-        const member = shape?.members.find(candidate => candidate.name === name);
-        return !!member && (!!member.node || !!member.indexable);
+    /** Whether a step from this remote node can lead to a node: then what follows on the path may do something. */
+    private mayBeRemoteNode(step: Step, name: string | undefined): boolean {
+        const remote = remoteReader(this.descriptor);
+        if (!remote || step.type === "call") return false; // what a method returns is data here
+        if (name === undefined) return remote.findsNodes || !!remote.shape.item;
+        const member = remote.shape.members.find(candidate => candidate.name === name);
+        if (member?.node || member?.indexable) return true;
+        return remote.findsNodes && member?.kind !== "method" && !isSensitive("read", member);
     }
 
     /**
      * Follows keys that came apart from the path (`IAiRemoteRequest.into`). They only read, and only
      * what a read of the current value shows: also of a described node, whose summary they enter. A key
      * that does not exist is no error here, because only the host knows the whole path: `missing` says why.
+     * @param toNode stop at the first node instead; the caller then goes on from it by its own path.
      */
-    async readInto(keys: readonly DataKey[]): Promise<{ readonly followed: number; readonly missing?: string }> {
+    async readInto(keys: readonly DataKey[], toNode = false): Promise<{ readonly followed: number; readonly missing?: string }> {
         for (const [followed, key] of keys.entries()) {
+            if (toNode && this.descriptor) return { followed };
             const shown = this.descriptor ? await shownValue(this.current) : this.current;
             this.values.splice(-1, 1, shown);
             this.described = { descriptor: undefined };

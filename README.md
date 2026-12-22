@@ -16,9 +16,7 @@ This engine was built for [Persephone](https://github.com/andriy-viyatyk/perseph
 
 ### What makes it self-correcting
 
-Every node describes itself with `kind`, `summary`, `members`, and `$help`. Members are allow-listed, so an unknown name returns the valid list plus “Did you mean …?” instead of an opaque failure, and `helpSearch` finds a member by purpose when the agent does not know where to look.
-
-A wrong path teaches the agent the right one.
+Every node describes itself with `kind`, `summary`, `members`, and `$help`. Members are allow-listed, so a wrong name is answered with the right ones: "Did you mean …?" when one is close, else the member list, or only the names when the agent has the list already. `helpSearch` finds a member by purpose when the agent does not know where to look.
 
 ## Install
 
@@ -112,7 +110,7 @@ A generalized description for that tool is:
 ```text
 Read or act on the live application object model by PATH. Start with no path to see the overview; every result comes with a hint listing what is under it, so you can discover the application from here without a separate guide.
 
-Paths use named members and short JSON literals such as items[2] or pages["id"]. Put method arguments in args and assignments in value; they are mutually exclusive. To call a method, pass args even when it takes none: args: []. A method path without args describes the method. An unknown member returns the valid member list instead of failing.
+Paths use named members and short JSON literals such as items[2] or pages["id"]. Put method arguments in args and assignments in value; they are mutually exclusive. To call a method, pass args even when it takes none: args: []. A method path without args describes the method. After an unknown name, the error lists the valid ones.
 ```
 
 ## Point at things on screen
@@ -164,7 +162,7 @@ const proxy = createRemoteProxy(shape, send);
 const answer = await resolveCall(proxy, { path: "items[0].title" });
 ```
 
-The engine stays on the host and only the shape crosses the boundary. Hint paths stay correct by construction, no string rewriting is needed, and there is one resolver engine and one schema version. The remote party shapes each result before it sends it, so the host asks for exactly what a path names: `items[0].title` is one request that answers with the title, at the `maxLength` of the call, and a cut value keeps its `truncated`, `shown`, `total` or `totalLength`. Hosts should still enforce transport timeouts. An assignment waits for the remote's answer, so a refusal is an error of that call. Code of the host assigns with `await proxy.aiVision.assign(name, value)`; the proxy object itself is frozen.
+The resolver runs on the host, and only the shape and the answers cross the boundary, so hints have the paths of the host. The remote party shapes each result before it sends it, and the host asks for exactly what a path names, at the `maxLength` of the call. An assignment waits for the remote's answer, so a refusal is an error of that call. Code of the host assigns with `await proxy.aiVision.assign(name, value)`; the proxy object itself is frozen. The host enforces the timeouts of its transport. Details: [Remote contract](#remote-contract).
 
 ## Reference
 
@@ -183,23 +181,23 @@ Every exposed node carries `aiVision: IAiVisionDescriptor`:
 
 | Field | Meaning |
 |---|---|
-| `kind` | Stable type name used to deduplicate member hints. |
+| `kind` | Stable type name. Its member list is sent once per session (see [Hints and the session set](#hints-and-the-session-set)). |
 | `summary` | One sentence shown wherever the node is listed. |
 | `members` | Static allow-list of properties and methods; reflection is not used. |
 | `groups` | Optional titles `{ key, title }` for the shared member groups named by `IAiMember.group`. |
 | `childrenLimit` | Optional cap on live children listed in hints and `$help` (default `20`, `DEFAULT_CHILDREN_LIMIT`; `Infinity` lists all). `$describe` does not use it. |
 | `childrenMore` | Optional text for the `… +N more` line, replacing the default advice, e.g. naming a list or search method. |
-| `overview` | Compact first-step map shown on the root hint and `$help`. |
+| `overview` | Compact first-step map, shown in the hint of the root and in the node's `$help`. |
 | `help` | Long-form text, or a synchronous function returning it, for `<path>.$help`. |
-| `identity` | Optional synchronous function returning the node's canonical root-relative path. |
+| `identity` | Optional synchronous function returning the node's canonical root-relative path. **Give it to nodes that your app wraps in a new object at each access:** search, approval and `expose` recognize a node by it. |
 | `children` | Optional synchronous or async live child listing; it must be cheap and side-effect free. |
 | `origin` | Optional short name of who wrote this node, when it is not the host, e.g. `page`. The first line of its hint and `$help` and its search results end in `[written by the page]`. `createRemoteProxy` sets it. |
-| `restricted` | Optional synchronous gate returning text; the whole subtree then stops resolving. |
+| `restricted` | Optional synchronous gate. While it returns text, the node is still listed, shown and explained by `$help`, but nothing beneath it resolves. |
 | `index` | Optional lookup for `items[3]` or `items["id"]`. It returns the item or a promise of it; `undefined` means no item. |
 | `provide` | Optional synchronous provider for advertised values not implemented on the target. |
 | `assign` | Optional `assign(name, value)`, may be async: every assignment to a `writable` member goes here instead of to the object. Throw to refuse. See [Assigning](#assigning). |
 | `undescribed` | Optional, `"data"` (default) or `"open"`: what a path may do with values below this node that have no descriptor. See [Values without a descriptor](#values-without-a-descriptor). |
-| `suggest` | Optional synchronous function for an unknown member name: return text to answer `<error> Did you mean <text>?` instead of the fuzzy name match, or `undefined` to keep the fuzzy match. Line breaks are collapsed. Local descriptors only; it does not cross `remote`. |
+| `suggest` | Optional synchronous function for an unknown member name: return text to answer `<error> Did you mean <text>?` instead of the fuzzy name match, or `undefined` to keep the fuzzy match. It does not cross `remote`. |
 | `elements` | Optional declarations for curated on-screen controls used by search and DOM wiring. |
 | `summarize` | Optional synchronous or async JSON-able instance summary for result shaping. |
 
@@ -214,15 +212,17 @@ Each `IAiMember` has:
 | `caution` | Optional warning printed with the member, and shown when the app asks its user (see [Approval](#approval)). |
 | `writable` | For properties, allows assignment through `value`. |
 | `node` | Says the property value is another safe AiVision node that search may follow. |
-| `hidden` | The member resolves normally but is left out of discovery: hints, `$help`, `$describe`, `helpSearch` and "Did you mean" suggestions. Use it for aliases of listed members and host-internal members. It crosses `remote`. |
-| `help` | Optional long-form text for this member. Never printed in member lists; returned by `<path>.<member>.$help`, carried in `$describe` members, and indexed by `helpSearch`. It crosses `remote`. |
-| `group` | Optional key of a shared member group (see [Hints and the session set](#hints-and-the-session-set)). It crosses `remote`. |
+| `hidden` | The member resolves normally but is left out of discovery: hints, `$help`, `$describe`, `helpSearch` and "Did you mean" suggestions. Use it for aliases of listed members and host-internal members. |
+| `help` | Optional long-form text for this member (see [Member help](#member-help)). |
+| `group` | Optional key of a shared member group (see [Hints and the session set](#hints-and-the-session-set)). |
+| `indexable` | Behind `expose`: the value has items (`rows[3]`). Not needed when the value is a `node`. |
+| `timeoutMs` | Behind `expose`: how long the host should wait for this member (see [Versioning and timeouts](#versioning-and-timeouts)). |
 
 Texts that a hint prints on one line (`kind`, `summary`, `signature`, `caution`, titles, child entries) stay on one line: a line break in them becomes a space. `help` and `overview` keep their lines. An object with an `aiVision` value is a node only when that value has a string `kind` and a `members` array; otherwise it is plain data.
 
 ### What a path reaches
 
-A path means the same in `resolveCall`, in a model behind `expose` and in `helpSearch`. Every hop is awaited, including async properties, items and calls. Discovery metadata is synchronous: `members`, `provide`, and `restricted` are called synchronously (while `children`, `index`, `assign` and `summarize` may be async).
+A path means the same in `resolveCall`, in a model behind `expose` and in `helpSearch`. (One difference: what a method of a remote returns is always data, see [Remote contract](#remote-contract).) Every hop is awaited, including async properties, items and calls. Discovery metadata is synchronous: `members`, `provide`, and `restricted` are called synchronously (while `children`, `index`, `assign` and `summarize` may be async).
 
 On a node with a descriptor, a name must be declared in `members` or be listed by `children()`. The declaration also decides what can be done with it: `()` or `args` call a `method`, never a `property`, and `value` assigns only a `writable` property. A child that is listed with a call, such as `.find("x")`, is a method.
 
@@ -233,6 +233,31 @@ A method that is only named is described, and nothing can follow it but `$help` 
 Names that belong to the JavaScript object system and not to the app are refused everywhere in a path: `__proto__`, constructors, the `prototype` of a function, and what every object or function inherits. Data or members of your own with such a name are not affected.
 
 Give arguments once. Literals in the path (`save(5)`) together with a different `args` are an error, and nothing is called. A request with `args` never ends silently without a call: where there is no method it is an error, and on a value that can be read the answer is the value with a `warning`.
+
+### Checking arguments
+
+The library does not read `signature`, so a method checks its own arguments. `validateCallArguments` does it with messages that an agent can act on:
+
+```js
+import { choiceRule, numberRule, stringRule, validateCallArguments } from "ai-vision";
+
+const document = {
+    export(...args) {
+        const [format, title, pages] = validateCallArguments("document.export", args, [
+            choiceRule("format", ["pdf", "html"], 'document.export("pdf")'),
+            stringRule("title", 'document.export("pdf", "Report")', { required: false }),
+            numberRule("pages", 'document.export("pdf", null, 3)', { required: false, minimum: 1 }),
+        ], { maxArgs: 3 });
+        return { format, title, pages };
+    },
+};
+```
+
+`document.export("doc")` throws `Invalid argument "format" for document.export: received "doc" (string); expected one of the current format values; valid values: "pdf", "html". Example: document.export("pdf")`.
+
+- The rules are `stringRule`, `numberRule`, `choiceRule`, `arrayOfChoicesRule` and `valueRule` (anything), or an `ArgumentRule` of your own. The last text of a rule is the example in the message.
+- An argument is required unless the rule says `required: false`. An optional one may be `null`, the only way to skip an argument in JSON; you get `undefined`, also in the type.
+- The choices may be a function that returns the current values. An empty list accepts nothing.
 
 ### Values without a descriptor
 
@@ -247,7 +272,7 @@ settings.theme = …     "theme" cannot be assigned: "settings" is plain data, n
 db.password            No property "password" in "db". It is an undescribed Db, so a path cannot look inside it.
 ```
 
-So an instance of a class, its methods and inherited names stay closed until the app describes them. To open something, declare it: give the object an `aiVision` descriptor (or `registerAiVision` for a class you do not own), or add a method or a `writable` member to the node that holds it. A described node inside plain data, such as an array of nodes, is a node like any other.
+So an instance of a class, its methods and inherited names stay closed until the app describes them. To open something, declare it: give the object an `aiVision` descriptor (or `registerAiVision` for a class you do not own), or add a method or a `writable` member to the node that holds it. A described node inside plain data, such as an array of nodes, is a node like any other, also in a remote.
 
 **`undescribed: "open"`** on a descriptor restores the behavior before 2.0 for the values below that node, and below every node further down that does not set the field itself: a path may also read any other property, call methods and assign, and `()` calls a declared `property` whose value is a function. It is there for the move to 2.0 and will be removed in 3.0. The descriptor carries it, so it holds in `resolveCall`, `expose` and `helpSearch` alike. It does not cross the wire, and data that came from a remote is never open.
 
@@ -405,7 +430,7 @@ await classifyCall(notes, { path: "clear", args: [] });
 | `unseen` | The rest of the path behind `first`. In `open("a").save()` it is `save()`: **what is there depends on what `open` returns**, so nothing is known about it |
 | `error`, `reason` | The request would fail |
 
-It reads the plain properties and items on the way, not the value at the end. Pass `{ approveReads: true }` when the hook has it. It is a forecast, and the app may change before the call:
+It reads the plain properties and items on the way, not the value at the end (in a remote that too, when it lies inside a property). Pass `{ approveReads: true }` when the hook has it. It is a forecast, and the app may change before the call:
 **to allow or refuse a call, use `approve`**, which decides at the moment it matters. For example, an app that only lets an agent read passes
 `approve: request => request.member?.readOnly === true || "This workspace is read-only."`, with `readOnly` as a field of its own on the methods that change nothing.
 
@@ -425,19 +450,28 @@ Call it as "board.snapshot()" (or pass "args").
 For a method that is the member line, its `help`, and how to call it (a method without `help` gets the
 same text without the middle paragraph). For a property with `help` whose value is a described node,
 the member's text comes first, then the node's own `$help`; for a plain value it replaces the "no
-AiVision descriptor" error. Naming a method without `$help` and without `args` still returns the
-`{ kind: "method", signature, summary, note }` object, now with `help` when the member has it.
+AiVision descriptor" error. Naming a method without `$help` and without `args` returns
+`{ kind: "method", signature, summary, help?, note }`.
 
 ### Hints and the session set
 
-A hint prints a kind's member list the first time the session sees that kind; afterwards only the kind
-line. The host keeps the `SeenKinds` set per agent session and passes it to every `resolveCall`;
-`hints: "always"` resends everything, and clearing the set (for example on a no-path call) starts over.
+A hint prints the member list of a node the first time the session sees it; afterwards only the first line and the live children. A
+list is recognized by its content: nodes of one `kind` share it, and a node of the same kind with other members gets its own
+(names, signatures, `writable` and whether there is a `caution` count; texts do not). An unknown name is answered with the list
+too, or, when the session has it, with one line:
+
+```text
+Members of Notes: items, add(), clear()
+Details: call with path "$help".
+```
+
+The host keeps the `SeenKinds` set per agent session and passes it to every `resolveCall`, which adds to it.
+`hints: "always"` resends everything, and clearing the set (for example on a no-path call) starts over. **A host that rebuilds the set,
+for example in another process, adds every entry of `hint.seen`.** With only `hint.kind` in it, all nodes of a kind count as seen.
 
 **Shared member groups.** When several kinds carry the same members (one automation API on several
 host objects, say), give those members a `group` key and declare a title in `groups`. The members stay
-in each descriptor's `members`, so resolution, validation, suggestions, `$describe` and `helpSearch`
-are unchanged. A member list prints them together, at the first member's position, under the title:
+in each descriptor's `members`, and everything else treats them as usual. A member list prints them together, at the first member's position, under the title:
 
 ```text
 members:
@@ -447,16 +481,13 @@ members:
     fill(locator, text) — Type into a field.
 ```
 
-The first full print records `$group:<key>` (`memberGroupSeenKey(key)`) in the session set. A later
-kind carrying the same group prints one line instead:
+A later kind carrying the same group prints one line instead:
 
 ```text
   automation (shared by browser pages and boards): click, fill — full lines were listed earlier in this session; details: "board.$help" or "board.<member>.$help".
 ```
 
-`hints: "always"` and `$help` always print groups in full. `resolveCall` records group keys in the set
-it is given. A host that rebuilds the set across a process boundary records `hint.kind` **and every
-entry of `hint.groups`** (the seen-set keys of the groups that hint printed in full).
+`hints: "always"` and `$help` always print groups in full.
 
 **Children cap.** Hints and `$help` list at most `childrenLimit` live children (default 20) and end
 with a count line. For a node with `index()` it also names the next child:
@@ -495,6 +526,9 @@ backed by `(query, limit) => helpSearch(root, query, limit)`.
 A search only reads what the model declares as safe, so it needs no approval: it never calls a method and never reads a member with a `caution` that is not a
 `node`. A child that is listed with a call (`.find("x")`) can be a result, but what is behind it is not searched.
 
+It looks at the 300 nodes nearest to the root, at most 5 levels below it, and at each node once. A node that fails is skipped. **When something was left out,
+the last entry has the origin `note`** and says which paths, so that an empty answer means "there is no such thing". It comes in addition to `limit` results.
+
 ### Reading a descriptor as data
 
 `$help` renders a node for an agent. `$describe` is its structured sibling: the same descriptor,
@@ -523,9 +557,9 @@ to change, whereas the `$describe` shape is a contract. Hosts are advised not to
 
 ### Remote contract
 
-`IAiVisionShape` is `{ schemaVersion, root }`. An `IAiNodeShape` contains `kind`, `summary`, optional `overview` and resolved `help`, `members`, optional `groups`, `childrenLimit` (`null` for "list all", since JSON has no `Infinity`) and `childrenMore`, optional element declarations, `indexable`, `hasChildren`, and an optional `item` shape. An `IAiMemberShape` contains the `IAiMember` fields (including the optional `help` and `group`) plus optional `indexable`, `timeoutMs`, nested `node`, and indexed `item`. Values, functions, and live children are fetched per request; the shape contains structure only.
+`IAiVisionShape` is `{ schemaVersion, root, nodes? }`. An `IAiNodeShape` contains `kind`, `summary`, optional `overview` and resolved `help`, `members`, optional `groups`, `childrenLimit` (`null` for "list all", since JSON has no `Infinity`) and `childrenMore`, optional element declarations, `indexable`, `hasChildren`, and an optional `item` shape. An `IAiMemberShape` contains the `IAiMember` fields, with the shape of the nested node as `node`, or of its items as `item`. Values, functions, and live children are fetched per request; the shape contains structure only.
 
-The wire request is `IAiRemoteRequest`: `{ action, path, into?, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, into?, missing?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
+The wire request is `IAiRemoteRequest`: `{ action, path, into?, nodes?, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, node?, into?, missing?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
 
 | Resolver operation | Request | Remote operation |
 |---|---|---|
@@ -546,9 +580,20 @@ member of a class instance. The answer's `into` is the number of keys that were 
 the next key does not exist, and `missing` says what is there instead of a `result`. A remote before 1.7 ignores `into` and answers with the whole
 value; the host then follows the keys itself, and asks again with the full path for something that was cut off.
 
+**Nodes that are not in the shape.** A shape is a picture from one moment. An item of another kind than the first one, an item of a list that
+was empty, a node inside plain data, or a node that a large model left out are not in it. When a path gets there, the remote answers a read with the shape of that node
+(`node`) instead of its value, and the host goes on from it with its own path. A remote that does this says `nodes: true` in its shape, and the host then
+sends `nodes: true` with `ai:get`. A host that changes shapes (a prefix for each `kind`, a warning in each `caution`) does the same with `node`
+in its `send`, or leaves `nodes` out of the shape to get none. What a **method** returns is always data in a remote, and so is the value of a property with a `caution`: each further
+request would run it again. `find("x").title` reads what a read of the result shows, and `find("x").save()` is refused. Return a path or a key to go on with.
+
+A shape has at most 500 nodes in 16 levels, those nearest to the root, and `onWarning` of `expose` names the first one that is left out. The usual cause is a link
+back to a parent that is wrapped anew at each access; `identity` on both ends it.
+
 **Old and new.** Both sides may run different versions of the package within schema major `1`, also 1.x and 2.x. Each side applies its own rules:
 a remote before 2.0 still answers a request that a host writes by hand for the inside of an undescribed value. A complete answer to a path into a
-cut method result needs 1.7 on both sides; with an older remote it is an error that says so.
+cut method result needs 1.7 on both sides; with an older remote it is an error that says so. Nodes that are not in the shape need 2.0 on both sides; else
+every item is taken for one like the first, and `refresh()` is needed after an empty list was filled.
 
 **What the host accepts.** A remote is another party, so `createRemoteProxy` checks what it sends. It throws for a shape that is
 not usable (a wrong type, another schema major). Inside a usable shape it drops members and elements with an invalid or
@@ -565,7 +610,7 @@ keeps or compares shapes, or handles signals itself:
 
 **Who wrote it.** `originNote` is added to the `$help` of every node of the model. `origin` names the author: each node's first line
 in hints, `$help` and search results then ends in `[written by the page]`. With an `originNote` and no `origin`, it reads
-`[written by the remote]`.
+`[written by the remote]`. The names of an unknown-member hint are marked in the same way.
 
 `createRemoteProxy` accepts `revalidate`, called before every remote request. Return `true` or
 `undefined` to continue, `false` to use the default stale-shape error, or a string to use that
@@ -630,12 +675,9 @@ the message.
 **`code`** comes from your app. When a member throws (a getter, a method, a rejected promise, an index hop, or a
 failed assignment) and the thrown value has its own non-empty string `code` — for example
 `Object.assign(new Error("Denied by the user"), { code: "rejected" })`, or Node's `ENOENT` —
-the envelope keeps it as `code`. An error without a string `code`, and the resolver's own
-path errors (unknown member, not writable, bad syntax), have no `code` key at all, exactly as
-before 1.4.0. The message is never rewritten; showing the code to the agent (for example as
-`Error [rejected]: …`) is the host's choice. `errCode(error)` is the helper the resolver uses,
-exported next to `errMessage(error)`. Codes survive a remote hop too (see
-[Remote contract](#remote-contract)).
+the envelope keeps it as `code`, also from a remote. An error without a string `code`, and the resolver's own
+path errors, have no `code` key. The message is never rewritten. `errCode(error)` is the helper the resolver uses,
+exported next to `errMessage(error)`.
 
 `resolveCall` answers with an envelope also when a descriptor itself fails: a `restricted()`,
 `children()`, `help()` or `summarize()` that throws. What the agent asked for comes first:
@@ -645,13 +687,11 @@ exported next to `errMessage(error)`. Codes survive a remote hop too (see
   `error`, because an agent would repeat the action.
 - Only the hint failed: the answer without `hint`, and a `warning`. On a failed call the hint is left out silently.
 
-### Versioning, timeouts, and results
+### Versioning and timeouts
 
 `schemaVersion` is integer major `1`. Changes are additive within a major and unknown fields are ignored. A breaking contract change bumps the schema major; the host keeps an adapter for the previous major for a stated compatibility window. npm package semver is separate, and `AI_VISION_VERSION` reports the library version. Two applications may run different package builds while consuming a compatible shape.
 
 The library reports declared `timeoutMs` values and starts no timers. The host enforces the timeout. `resolveTimeout(perCall, declared, runtime, fallback)` returns `{ ms, level }`: the first of the per-call option, the remote's declaration, the host's setting and the fallback that is a positive number, and which one it was (`call`, `declared`, `runtime` or `fallback`). 30 seconds is a good fallback. The timeout error should name the path and the level, so the agent knows what to change; leave the remote running. A value too long for a JavaScript timer, such as `Infinity`, becomes the longest one (about 24 days). `resolveTimeoutMs` returns only the number.
-
-`restricted()` gates a whole subtree: the node may still be listed and explained with `$help`, but nothing beneath it resolves.
 
 ### Results and their size
 
@@ -710,17 +750,9 @@ number of spaces per level of JSON, by default 2; `0` is compact.
 
 See [`examples/demo-page`](examples/demo-page) for the static browser proof. Run `npm run build` first; it imports `dist` directly and also works from `file://`.
 
-## Releasing
+## Development
 
-Releases are published by GitHub Actions through npm trusted publishing (OIDC), so no token is
-stored anywhere and no one-time password is needed:
-
-```
-npm version patch        # or minor / major: bumps package.json, commits, tags vX.Y.Z
-git push --follow-tags   # the Release workflow builds, publishes with provenance, creates the GitHub release
-```
-
-The workflow refuses a tag that disagrees with `package.json`. See `.github/workflows/release.yml`.
+[CLAUDE.md](CLAUDE.md) has the layout of the repository, the commands and how a release is made. A pushed version tag publishes to npm with provenance.
 
 ## License
 
