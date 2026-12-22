@@ -1,3 +1,4 @@
+import { installHighlightOverlay } from "./highlight.js";
 import type { CreateElementsOptions, IAiElementRevealRequest, IAiHighlightOptions, IAiHighlightResult } from "./types.js";
 import type { IAiElement, IAiElementDeclaration, IAiMember } from "../core/types.js";
 
@@ -101,7 +102,8 @@ function validateDeclarations(declarations: readonly IAiElementDeclaration[]): v
 function isVisible(selector: string): boolean {
     if (typeof document === "undefined") return false;
     try {
-        return Array.from(document.querySelectorAll<HTMLElement>(selector)).some(element => element.offsetParent !== null);
+        const overlay = installHighlightOverlay();
+        return Array.from(document.querySelectorAll(selector)).some(element => overlay.isVisible(element));
     } catch {
         return false;
     }

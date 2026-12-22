@@ -26,19 +26,23 @@
   "exports": {
     ".": {
       "types": "./dist/core/index.d.ts",
-      "import": "./dist/core/index.js"
+      "import": "./dist/core/index.js",
+      "default": "./dist/core/index.js"
     },
     "./dom": {
       "types": "./dist/dom/index.d.ts",
-      "import": "./dist/dom/index.js"
+      "import": "./dist/dom/index.js",
+      "default": "./dist/dom/index.js"
     },
     "./remote": {
       "types": "./dist/remote/index.d.ts",
-      "import": "./dist/remote/index.js"
+      "import": "./dist/remote/index.js",
+      "default": "./dist/remote/index.js"
     },
     "./ui-highlight.js": {
       "types": "./dist/dom/ui-highlight.d.ts",
-      "import": "./dist/dom/ui-highlight.js"
+      "import": "./dist/dom/ui-highlight.js",
+      "default": "./dist/dom/ui-highlight.js"
     }
   },
   "sideEffects": [

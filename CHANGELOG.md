@@ -56,12 +56,30 @@ New:
 - One walk for `resolveCall`, `expose` and `helpSearch`. The same path gives the same answer in each: async properties in the middle of a path work
   in a remote, `map.key`, `map["key"]` and `set[0]` work locally, and arrays and maps with a descriptor have their items without `index()`.
 - A child that is listed with a call (`.find("x")`) is a method, also in a remote.
+- **The highlight overlay works on pages that block inline scripts**, `eval` and inline styles: `installHighlightOverlay()` and `highlightElement()` run it as a function of the
+  module. `highlightOverlaySource` and `ai-vision/ui-highlight.js` stay as they were. *Hosts that evaluate the source themselves because of such a policy can stop.*
+- **A callout is above modal dialogs, popovers and fullscreen elements, and its buttons work there.** It was behind them. It is now a child of the dialog, popover
+  or fullscreen element it belongs to, and is moved when one opens later.
+- **`highlight` takes the first visible match.** It took the first one, also when it was hidden, and the callout was gone after half a second. When every match is hidden, it
+  answers `found: true, highlighted: 0` and a new `reason`. *Hosts that wait for a button press:* check `highlighted`, not only `found`.
+- **`visible` in `elements` and the overlay follow one rule**, now also `isVisible(element)` of the overlay. Fixed controls were "not visible"; hidden SVG elements, controls with
+  `visibility: hidden` and controls in a closed `<details>` were "visible".
+- `reveal` shows one hidden control and not every match, and the page's inline style comes back exactly, also after two highlights of one control.
+- **Escape closes the callouts and does not reach the app**, which could close its own dialog with it. Keys with a modifier and Escape in an input method are left alone.
+- Callouts for keyboard and screen reader: the text is announced, the card is a named group, Tab leads from the target to its buttons, a click leaves the focus where it was, and
+  closing with the keyboard returns it.
+- The look of a callout does not change with the page: resets, `!important` rules, inherited text styles, right-to-left pages, a CSS `zoom` or `transform`. In a small
+  window a long text scrolls and the buttons stay in reach. In a forced-colors mode the card uses the colors of the user.
+- Several copies of the overlay on one page: the newest serves all callers, and `clear()` also removes what an older one has drawn.
+- The package can be loaded with `require()` where Node supports that for ES modules, and has no source maps any more: they named files that it does not contain.
 - A path may start with an item of the root: `[0].title`. Hints and `$describe` already printed such paths.
 - After a call, the hint has paths that work without calling again when a node on the way has an `identity()`.
 - Keys of a request (`into`) are followed completely when the remote itself holds a proxy of another remote; long values were read from a cut copy. An
   answer may have the new field `missing`, the reason why a key does not exist.
 
 ## 1.7.0
+
+*Not published on its own; part of 2.0.0.*
 
 Complete answers from a remote model. Hosts and remotes of different versions keep working together within schema major 1;
 what needs the new version on both sides is named below.
@@ -120,6 +138,8 @@ Results that fit. A cut result looks different from before; code that reads mark
 - A large value is read only as far as it is shown: an object with 500,000 keys took over a second.
 
 ## 1.6.2
+
+*Not published on its own; part of 2.0.0.*
 
 Fixes only; every declared member keeps working under the paths that worked before.
 

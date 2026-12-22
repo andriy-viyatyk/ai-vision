@@ -1,4 +1,4 @@
-import { highlightOverlaySource } from "./highlight-source.generated.js";
+import { runHighlightOverlay } from "./highlight-overlay.generated.js";
 import type { IAiElementRevealRequest, IAiHighlightApi, IAiHighlightOptions, IAiHighlightResult } from "./types.js";
 
 declare global {
@@ -7,18 +7,13 @@ declare global {
     }
 }
 
+/** Install the overlay in this page and return its API. A copy of the same or a newer version that is already there is
+ *  used; an older one is replaced. Draws nothing. */
 export function installHighlightOverlay(): IAiHighlightApi {
     if (typeof window === "undefined" || typeof document === "undefined") {
         throw new Error("The highlight overlay requires a browser document.");
     }
-    const existing = window.__aiVisionHighlight;
-    if (existing) return existing;
-
-    const script = document.createElement("script");
-    script.text = highlightOverlaySource;
-    (document.head ?? document.documentElement).appendChild(script);
-    script.remove();
-
+    runHighlightOverlay();
     const installed = window.__aiVisionHighlight;
     if (!installed) throw new Error("The highlight overlay did not install.");
     return installed;
@@ -38,4 +33,3 @@ export function highlightElement(
         ...(reveal !== undefined ? { reveal } : {}),
     }));
 }
-

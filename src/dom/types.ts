@@ -5,7 +5,7 @@ export interface IAiHighlightOptions {
     text?: string;
     /** Bold heading above the text. */
     title?: string;
-    /** Highlight every match instead of only the first (capped at 20 rings). Defaults to false. */
+    /** Highlight every visible match instead of only the first (capped at 20 rings). Defaults to false. */
     all?: boolean;
     /** Scroll the target into view first. Defaults to true. */
     scroll?: boolean;
@@ -25,12 +25,14 @@ export interface IAiHighlightResult {
     found: boolean;
     /** How many elements the selector matched (may exceed the number highlighted). */
     count: number;
-    /** How many were actually ringed (1 unless `all: true`; capped at 20). */
+    /** How many were actually ringed (1 unless `all: true`; capped at 20). 0 when every match is hidden: see `reason`. */
     highlighted?: number;
     /** The selector that was used. */
     selector: string | null;
     /** Present only when the selector was malformed or missing. */
     error?: string;
+    /** Why nothing was drawn although the selector matched: every match is hidden. */
+    reason?: string;
 }
 
 /** Internal request for a declaration-scoped temporary reveal. */
@@ -43,6 +45,8 @@ export interface IAiHighlightApi {
     readonly version: number;
     show(options: IAiHighlightOptions & { selector: string; reveal?: IAiElementRevealRequest }): IAiHighlightResult;
     clear(id?: string): number;
+    /** The visibility rule of the overlay and of `elements`: rendered and with a size, also when it is scrolled out of view. */
+    isVisible(element: Element): boolean;
 }
 
 export interface CreateElementsOptions {

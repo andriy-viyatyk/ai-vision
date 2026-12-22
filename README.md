@@ -136,11 +136,20 @@ console.log(elements.provide("elements").value);
 await elements.provide("highlight").value("save", "Click here to save");
 ```
 
-With a visible `<button data-name="save">Save</button>`, `elements` reports an item such as `{ name: "save", visible: true, selector: "[data-name=\"save\"]" }`; `highlight("save", "Click here to save")` draws the fixed callout ring and message. The overlay is dependency-free and ASCII-only. Its source is injectable as the `highlightOverlaySource` string into a frame you do not own, and it deliberately uses a fixed accent palette so a user can always tell that an agent placed the callout.
+With a visible `<button data-name="save">Save</button>`, `elements` reports an item such as `{ name: "save", visible: true, selector: "[data-name=\"save\"]" }`; `highlight("save", "Click here to save")` draws the fixed callout ring and message. The overlay is dependency-free and ASCII-only, and it deliberately uses a fixed accent palette so a user can always tell that an agent placed the callout.
+
+- **What is visible.** `visible` and `highlight` follow one rule: rendered, not `visibility: hidden`, not in a closed `<details>`, and with a size. A control that is scrolled out of view is visible, and `highlight` scrolls to it. Opacity and covering elements are not tested.
+- **Which match.** The first visible match, or up to 20 visible ones with `all: true`. When every match is hidden, nothing is drawn: the result is `found: true, highlighted: 0` with a `reason`. A declaration with `reveal: { selector, display }` shows one hidden control (with `all`, up to 20) while it is highlighted.
+- **Above everything.** The callout is in the browser's top layer, also over a modal `<dialog>`, a popover and a fullscreen element, and its buttons work there. To make this possible, it is a child of the open dialog, popover or fullscreen element that it belongs to.
+- **Closing.** A button of the callout or Escape. The app does not see that Escape, so its own dialog stays open (only a capture listener on `window` that was there first sees it). The callout also goes when its target is removed or hidden. Nothing stays in the page: no listener, timer, style or element.
+- **Focus and screen readers.** The callout never takes the focus. The text is announced through a live region. Tab leads from a focusable target to the buttons, and closing with the keyboard returns the focus.
+- **Limits.** Targets in shadow roots and in frames are not found by a selector of the page. A page that sets `inert` or `aria-hidden` on `<body>` itself disables the callout too.
 
 Callouts can provide buttons with `buttons: ["Save", "Cancel"]`. The labels replace Close. A
 pressed button clears the highlight and calls `onButton(label, id)` in the same realm. Invalid or
 empty labels are skipped; an empty list uses Close.
+
+`installHighlightOverlay()` runs the overlay as a function of the module, so it works under a content security policy that blocks inline scripts, `eval` and inline styles. For a frame or page of another realm, evaluate the `highlightOverlaySource` string there, or load the file `ai-vision/ui-highlight.js`. Several copies can meet on one page: the newest version serves all callers and clears what an older one has drawn.
 
 ## Expose your app to another host
 
@@ -173,7 +182,7 @@ The resolver runs on the host, and only the shape and the answers cross the boun
 | `ai-vision` | Core descriptors, resolver, approval, hints, search, shaping, the answer as text, validation, remote proxy, and timeout precedence. |
 | `ai-vision/dom` | `createElements`, `highlightElement`, `installHighlightOverlay`, and `highlightOverlaySource`. |
 | `ai-vision/remote` | `expose`, `IAiVisionRemote`, and remote wire types. |
-| `ai-vision/ui-highlight.js` | The raw dependency-free ASCII-only overlay script. |
+| `ai-vision/ui-highlight.js` | The raw dependency-free ASCII-only overlay script. It installs `window.__aiVisionHighlight`. |
 
 ### Descriptor contract
 
