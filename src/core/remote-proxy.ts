@@ -21,7 +21,6 @@ export interface IRemoteProxyOptions {
      *  `originNote`; without both, nothing is marked. */
     readonly origin?: string;
     readonly onWarning?: (message: string) => void;
-    readonly onError?: (error: unknown) => void;
     /** Called before every remote request. Resolve `true` or `undefined` to proceed; `false` to
      *  fail the request with a default "the remote shape changed" error; a string to fail it with
      *  that message. Lets a host revalidate a cached shape lazily instead of trusting an event. */
@@ -41,6 +40,9 @@ export const STALE_REMOTE_SHAPE_MESSAGE = "The remote model's shape changed sinc
 /**
  * The host's side of a remote model: a node tree built from the shape, whose values are requests.
  * The shape and every answer go through `remote-intake.ts`. Throws when `shape` is not a usable one.
+ *
+ * An assignment is a request too, so it goes through `assign()` and not through a setter: whoever
+ * assigns waits for the answer, and hears of a refusal.
  *
  * What a request does is always in its `action` and `path`: one member, by its full path from the
  * root. Steps inside a member's value travel apart, in `into`, and can only read. So a host that
@@ -92,6 +94,10 @@ export function createRemoteProxy(
             ...(nodeShape.indexable || memberIndexable ? { index: (key: DataKey) => index(key) } : {}),
             summarize: () => summarize(),
             provide: name => provide(name),
+            assign: async (name, value) => {
+                const declared = members.find(member => member.name === name);
+                await request({ action: "ai:set", path: appendMember(path, name), value, ...timeout(declared?.timeoutMs) });
+            },
         };
         registerRemoteReader(descriptor, {
             provide,
@@ -99,22 +105,8 @@ export function createRemoteProxy(
             summarize: ask => summarize(ask) as Promise<RemoteAnswer>,
         });
 
-        const proxy: RemoteNode = { aiVision: descriptor, __aiVisionPath: path };
-        for (const member of members) {
-            if (member.kind !== "property" || !member.writable) continue;
-            Object.defineProperty(proxy, member.name, {
-                configurable: true,
-                enumerable: false,
-                set: (value: unknown) => {
-                    void request({
-                        action: "ai:set",
-                        path: appendMember(path, member.name),
-                        value,
-                        ...timeout(member.timeoutMs),
-                    }).catch(error => options.onError?.(error));
-                },
-            });
-        }
+        // Frozen, so that `node.title = "x"` in code of the host throws instead of changing nothing.
+        const proxy: RemoteNode = Object.freeze({ aiVision: descriptor, __aiVisionPath: path });
         return proxy;
     }
 
@@ -129,7 +121,11 @@ export function createRemoteProxy(
         if (!member) {
             if (!nodeShape.hasChildren) return undefined;
             assertRemoteName(name);
-            return { value: read({ action: "ai:get", path: memberPath }, ask) };
+            return {
+                value: ask?.call
+                    ? (...args: unknown[]) => read({ action: "ai:invoke", path: memberPath, args }, ask)
+                    : read({ action: "ai:get", path: memberPath }, ask),
+            };
         }
 
         const timeoutMs = timeout(member.timeoutMs);
@@ -176,8 +172,6 @@ export function createRemoteProxy(
         ask: IRemoteAsk | undefined,
     ): unknown {
         assertRemoteName(key);
-        // A path cannot start with brackets, so no remote could answer it.
-        if (!path) throw new Error(`No item ${JSON.stringify(key)}: the root of a remote model has no items.`);
         const itemPath = appendIndex(path, key);
         if (nodeShape.item) return buildNode(nodeShape.item, itemPath, undefined, declaredTimeoutMs);
         return read({ action: "ai:get", path: itemPath, ...timeout(declaredTimeoutMs) }, ask);
@@ -208,7 +202,9 @@ export function createRemoteProxy(
             const path = [...into.slice(0, followed), ...keys].reduce<string>(appendDataKey, base.path);
             return read({ ...base, path }, { into: [], maxLength: ask.maxLength }) as Promise<RemoteAnswer>;
         };
-        return new RemoteAnswer(lifted.value, followed, { ...lifted.flags, ...flagsOf(response) }, reread);
+        // A remote of 1.7 follows the keys too, but gives no reason.
+        const missing = response.into !== undefined && followed < into.length ? response.missing ?? "" : undefined;
+        return new RemoteAnswer(lifted.value, followed, missing, { ...lifted.flags, ...flagsOf(response) }, reread);
     }
 
     async function requestChildren(path: string): Promise<readonly IAiChild[]> {

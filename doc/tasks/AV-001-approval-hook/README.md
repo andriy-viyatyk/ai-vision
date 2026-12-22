@@ -28,15 +28,14 @@ much better than "allow tool `call`?".
 
 ### Where it fits in ai-vision (`C:\projects\ai-vision`)
 
-- [`src/core/resolver.ts`](../../../src/core/resolver.ts) — `resolveCall(root, request,
-  seenKinds)` is the single chokepoint. The walk loop already has the three effect points:
-  - **write**: the `isLast && hasValue` branch, just before `(current)[name] = valueToAssign`;
-  - **call**: `value.apply(target, args)` in two places (explicit `()` segment, and a method named
-    as the last segment with `request.args`). Intermediate calls (`pages.openFile(...).editor`)
-    go through the same code;
-  - **read**: `provided ? provided.value : target[name]` — a getter read on every hop.
-  It also has a precedent for a gate: `descriptor.restricted()` stops the walk with a message
-  before anything under the node resolves.
+- [`src/core/walk.ts`](../../../src/core/walk.ts) — since AV-007, `Walk.perform(effect)` is the single
+  chokepoint: every member or item that is read, every method that is called (also in the middle of a
+  path, and with `request.args`) and every assignment passes there, for local and remote members, with
+  its action, step, declaration, arguments and value. The walk has the path so far (`path`) and the
+  stable one (`canonicalPath()`). Plain data, a method that is only named, `$help` and `$describe` do
+  not pass. `helpSearch` and `expose` use the same class, so the hook is something the resolver hands
+  to its walk. `descriptor.restricted()` is a precedent for a gate: a `PathError` stops the walk with
+  a message.
 - [`src/core/types.ts`](../../../src/core/types.ts) — `IAiMember` has `caution?`,
   `writable?`, `node?` (`node` already means "reading it is safe"). `IAiVisionDescriptor.identity()`
   gives a canonical, addressable path for a node.

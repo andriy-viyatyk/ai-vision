@@ -4,8 +4,13 @@ import type { IAiMember } from "./types.js";
 /** At most this many names are offered: a longer list stops being a one-line correction. */
 const MAX_SUGGESTIONS = 3;
 
+/** The visible members whose names are an exact or near match for the rejected one (`findNearNames`). */
+export function findMemberSuggestions(name: string, members: readonly IAiMember[]): readonly string[] {
+    return findNearNames(name, visibleMembers(members).map(member => member.name));
+}
+
 /**
- * Find the member names that are an exact or near match for the rejected one.
+ * Find the names that are an exact or near match for the rejected one.
  *
  * Returns **every** equally-good candidate rather than only an unambiguous winner. A tie is
  * common and does not mean we know nothing: `pagez` is one edit from both `pages` (substitute)
@@ -17,11 +22,10 @@ const MAX_SUGGESTIONS = 3;
  * likelier typo than a deletion, which is what puts `pages` ahead of `page` for `pagez` — then
  * declaration order, so the result is deterministic.
  */
-export function findMemberSuggestions(name: string, allMembers: readonly IAiMember[]): readonly string[] {
-    const members = visibleMembers(allMembers);
+export function findNearNames(name: string, names: readonly string[]): readonly string[] {
     const normalizedName = name.toLowerCase();
-    const exactMatches = members.filter(member => member.name.toLowerCase() === normalizedName);
-    if (exactMatches.length) return exactMatches.slice(0, MAX_SUGGESTIONS).map(member => member.name);
+    const exactMatches = names.filter(candidate => candidate.toLowerCase() === normalizedName);
+    if (exactMatches.length) return exactMatches.slice(0, MAX_SUGGESTIONS);
 
     // Distance 2 only for a name long enough that two edits still leave it recognisable. On short
     // names almost everything is within two edits of everything else (`ui` and `fs`, say), and a
@@ -29,15 +33,11 @@ export function findMemberSuggestions(name: string, allMembers: readonly IAiMemb
     const maxDistance = name.length >= 5 ? 2 : 1;
     const candidates: { name: string; distance: number; lengthGap: number; order: number }[] = [];
 
-    members.forEach((member, order) => {
-        const distance = levenshteinDistance(name, member.name);
-        if (distance > maxDistance) return;
-        candidates.push({
-            name: member.name,
-            distance,
-            lengthGap: Math.abs(member.name.length - name.length),
-            order,
-        });
+    names.forEach((candidate, order) => {
+        const lengthGap = Math.abs(candidate.length - name.length);
+        if (lengthGap > maxDistance) return; // the names of data can be long, and many
+        const distance = levenshteinDistance(name, candidate);
+        if (distance <= maxDistance) candidates.push({ name: candidate, distance, lengthGap, order });
     });
 
     candidates.sort((left, right) =>

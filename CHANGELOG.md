@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.0.0
+
+**Breaking.** A path reaches only what the app declared, and an answer never looks like success when nothing happened. The wire format is
+the same schema major 1: hosts and remotes of 1.x and 2.x work together.
+
+What changes, and how to upgrade:
+
+- **Below a value without a descriptor, a path only reads its plain data**: entries of plain objects, arrays, maps and sets, and the
+  `length` of a list. Methods (`rows.slice(0, 5)`, `db.query()`), assignments (`settings.theme`), and everything inside a class instance are
+  refused. *Upgrade:* describe the object, or declare a method or a `writable` member on the node that holds it. To move step by step, set
+  `undescribed: "open"` on the root descriptor, which keeps the old behavior for the whole tree, and remove it when the paths your agents use are
+  declared. It will be removed in 3.0.
+- **A name that is not in plain data is an error** that lists what is there; it was `null`. *Upgrade:* code that polls for an optional
+  field catches the error, or reads the object around it.
+- **A call that could not run is an error or carries a `warning`**: `args` on something that has no method, a declared method that the object does
+  not have, a path that goes on after an uncalled method (`save.x`). These answered `null`, a value, or the description of the method.
+- **`()` and `args` call only members declared as `method`.** A `property` whose value is a function could be called with `()` when it was local.
+- **An assignment to a remote member waits for the remote.** What it refuses is an error, with its `code`; the answer was always `ok`. *Upgrade:*
+  remove the `onError` option of `createRemoteProxy`; nothing would call it. A proxy has no setters any more and is frozen: code that wrote
+  `proxy.title = "x"` calls `await proxy.aiVision.assign("title", "x")`.
+- **A `writable` member that only `provide()` serves needs the new `assign`.** Without it the assignment is an error; it added an unused property to the
+  object and answered `ok`.
+- An async `index()` that finds nothing is `No item …`, like a synchronous one; it was `null`.
+
+New:
+
+- `assign(name, value)` on a descriptor: takes every assignment to a `writable` member, may be async, and throws to refuse.
+- One walk for `resolveCall`, `expose` and `helpSearch`. The same path gives the same answer in each: async properties in the middle of a path work
+  in a remote, `map.key`, `map["key"]` and `set[0]` work locally, and arrays and maps with a descriptor have their items without `index()`.
+- A child that is listed with a call (`.find("x")`) is a method, also in a remote.
+- A path may start with an item of the root: `[0].title`. Hints and `$describe` already printed such paths.
+- After a call, the hint has paths that work without calling again when a node on the way has an `identity()`.
+- Keys of a request (`into`) are followed completely when the remote itself holds a proxy of another remote; long values were read from a cut copy. An
+  answer may have the new field `missing`, the reason why a key does not exist.
+
 ## 1.7.0
 
 Complete answers from a remote model. Hosts and remotes of different versions keep working together within schema major 1;

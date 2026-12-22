@@ -68,7 +68,7 @@ function headline(descriptor: IAiVisionDescriptor): string {
 /**
  * `  … +N more — <advice>`. The list in `$describe` is cut too when it is long, so the advice says how
  * to get more of it, and names one child to read where the node takes a key.
- * @param path of the node; `undefined` means the list is relative to an unnamed object.
+ * @param path of the node, empty at the root; `undefined` means the list is relative to an unnamed object.
  * @param next the first child that is not listed.
  */
 function moreLine(rest: number, cap: IChildrenCap, path: string | undefined, next: IAiChild | undefined): string {
@@ -79,7 +79,7 @@ function defaultMoreAdvice(cap: IChildrenCap, path: string | undefined, next: IA
     const list = path === undefined
         ? `full list: "$describe" on this object (its "children" field)`
         : `full list: call "${path ? `${path}.$describe` : "$describe"}" (its "children" field)`;
-    const one = cap.indexable && path && next?.segment?.startsWith("[")
+    const one = cap.indexable && path !== undefined && next?.segment?.startsWith("[")
         ? `read one by its key, as in ${joinChildPath(path, next.segment)}; `
         : "";
     return `${one}${list}, with a larger maxLength if that is cut.`;

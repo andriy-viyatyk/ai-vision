@@ -8,6 +8,7 @@ Tasks for the ai-vision library. Each task is a folder `tasks/AV-NNN-short-name/
 - [ ] [AV-004: Small fixes for 1.6.2: declared names, safe envelopes, clear arguments](tasks/AV-004-stop-gaps-1-6-2/README.md)
 - [ ] [AV-005: Complete answers from a remote model](tasks/AV-005-complete-remote-answers/README.md)
 - [ ] [AV-006: Results that fit](tasks/AV-006-results-that-fit/README.md)
+- [ ] [AV-007: One walk, only declared members (2.0.0)](tasks/AV-007-one-walk/README.md)
 
 ## Planned
 

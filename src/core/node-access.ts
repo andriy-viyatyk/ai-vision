@@ -1,19 +1,24 @@
-import { childrenTotal, remoteReader } from "./remote-data.js";
+import { remoteReader } from "./remote-data.js";
 import type { IRemoteAsk } from "./remote-data.js";
+import { dataEntry } from "./shown-content.js";
 import { getAiVision } from "./types.js";
-import type { IAiChild, IAiVisionDescriptor } from "./types.js";
-import type { PathSegment } from "./path-parser.js";
-import { isObjectPrototype, isPromiseLike } from "./value-kind.js";
+import type { IAiVisionDescriptor } from "./types.js";
+import { isMap, isObjectPrototype, isPromiseLike } from "./value-kind.js";
 
 /**
- * How one path segment reaches a value of the app: which names a path may use, and what a name in
- * brackets means. The resolver, `expose` and `helpSearch` each walk a path with their own error
- * texts, but they all touch an object through this module, so a name that is refused in one walk is
- * refused in every one.
+ * How a name reaches a value of the app: the names no path may use, and reading, calling and
+ * assigning one member or item of a node. Which members a node has is decided before, in `walk.ts`.
  */
 
 /** A member name a path can write after a dot. */
 export const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/** How to call the method at a path. A name that needs brackets can be read, but not called. */
+export function callAdvice(memberPath: string): string {
+    return memberPath.endsWith("]")
+        ? "Its name cannot be written after a dot, so a path cannot call it."
+        : `Call it as "${memberPath}()" (or pass "args").`;
+}
 
 // ── Names of the language ───────────────────────────────────────────────────────────────────────
 
@@ -71,11 +76,11 @@ function isLanguagePrototype(object: object): boolean {
     return typeof object === "function" && Object.getPrototypeOf(parent) === null;
 }
 
-function isObject(value: unknown): value is object {
+export function isObject(value: unknown): value is object {
     return (typeof value === "object" && value !== null) || typeof value === "function";
 }
 
-// ── Reading one step ────────────────────────────────────────────────────────────────────────────
+// ── One member or item ──────────────────────────────────────────────────────────────────────────
 
 /**
  * The value of a member: from `provide()` when the descriptor supplies it, else from the object.
@@ -95,20 +100,60 @@ export function readMember(
 
 /**
  * The item `[key]` of a node, `undefined` when there is none. An `index()` hook may return a
- * promise, which is passed on. Ask `memberInBrackets` first: the key may be a member name.
+ * promise, which is passed on.
  * @param ask as in `readMember`.
  */
 export function readItem(
     target: unknown,
-    descriptor: IAiVisionDescriptor | undefined,
+    descriptor: IAiVisionDescriptor,
     key: string | number,
     ask?: IRemoteAsk,
 ): unknown {
     const remote = ask && remoteReader(descriptor);
     if (remote) return remote.index(key, ask);
-    if (descriptor?.index) return indexedItem(descriptor.index(key), key);
-    if (Array.isArray(target)) return typeof key === "number" ? target[key] : undefined;
-    return typeof target === "object" ? readProperty(target, String(key)) : undefined;
+    if (descriptor.index) return indexedItem(descriptor.index(key), key);
+    if (isCollection(target)) return dataEntry(target, key)?.value;
+    return readProperty(target, String(key));
+}
+
+/** An object that has items without an `index()`: they are its own. */
+export function isCollection(target: unknown): target is unknown[] | Map<unknown, unknown> {
+    return Array.isArray(target) || (isObject(target) && isMap(target));
+}
+
+/**
+ * Assigns a member: through `assign()` when the descriptor has it, else to the object. Finished when
+ * the promise is; it is rejected when the app refused.
+ */
+export async function assignMember(
+    target: unknown,
+    descriptor: IAiVisionDescriptor | undefined,
+    name: string,
+    value: unknown,
+): Promise<void> {
+    assertAppName(target, name);
+    // The remote does the same on its side, where the current value is.
+    const assigned = remoteReader(descriptor) ? value : await asHeld(value, () => readMember(target, descriptor, name));
+    if (descriptor?.assign) {
+        await descriptor.assign(name, assigned);
+        return;
+    }
+    if (!isObject(target)) throw new Error("only an object has properties to assign.");
+    if (!(name in target) && descriptor?.provide?.(name)) {
+        throw new Error("the app provides its value and has no way to assign it.");
+    }
+    (target as Record<string, unknown>)[name] = assigned;
+}
+
+/**
+ * MCP clients parse `value` as JSON, so an agent that means to write *text* that happens to be JSON
+ * cannot get a string through: whatever it sends arrives already parsed into an object. Telling it to
+ * "stringify first" is advice it cannot follow, because the client parses the result again. So when
+ * the member holds a string and an object or array arrives, it is written as text.
+ */
+async function asHeld(value: unknown, readCurrent: () => unknown): Promise<unknown> {
+    if (typeof value !== "object" || value === null) return value;
+    return typeof await readCurrent() === "string" ? JSON.stringify(value, null, 2) : value;
 }
 
 function readProperty(target: unknown, name: string): unknown {
@@ -125,48 +170,4 @@ function indexedItem(item: unknown, key: string | number): unknown {
         return found;
     };
     return isPromiseLike(item) ? item.then(check) : check(item);
-}
-
-// ── What a segment names ────────────────────────────────────────────────────────────────────────
-
-/**
- * The member name `[key]` stands for, or `undefined` when the key asks for an item. On a described
- * node that is not indexable, a key is a member name in another spelling (`node["my-name"]`), so it
- * is held to the declared list like a name after a dot. Items the node lists as live children and
- * the elements of an array stay items.
- */
-export async function memberInBrackets(
-    target: unknown,
-    descriptor: IAiVisionDescriptor | undefined,
-    key: string | number,
-): Promise<string | undefined> {
-    if (!descriptor || descriptor.index) return undefined;
-    if (typeof key === "number" && Array.isArray(target)) return undefined;
-    const name = String(key);
-    if (descriptor.members.some(member => member.name === name)) return name;
-    const children = await descriptor.children?.() ?? [];
-    return isListed(children, segment => segment === `[${JSON.stringify(key)}]`) ? undefined : name;
-}
-
-/** `children()` may list `.grouped` or `.editor`: those names are valid even if not in `members`. */
-export async function isLiveChildMember(descriptor: IAiVisionDescriptor, name: string): Promise<boolean> {
-    const children = await descriptor.children?.() ?? [];
-    return isListed(children, segment => segment === `.${name}` || segment.startsWith(`.${name}(`));
-}
-
-/** A list that a remote sent only in part proves nothing about the rest; the remote will answer. */
-function isListed(children: readonly IAiChild[], matches: (segment: string) => boolean): boolean {
-    return children.some(child => matches(child.segment)) || childrenTotal(children) > children.length;
-}
-
-/** The segment that writes a member name in a path: after a dot when it can be, else in brackets. */
-export function memberSegment(name: string): Extract<PathSegment, { type: "member" | "index" }> {
-    return IDENTIFIER.test(name) ? { type: "member", name } : { type: "index", key: name };
-}
-
-/** How to call the method at a path. A name that needs brackets can be read, but not called. */
-export function callAdvice(memberPath: string): string {
-    return memberPath.endsWith("]")
-        ? "Its name cannot be written after a dot, so a path cannot call it."
-        : `Call it as "${memberPath}()" (or pass "args").`;
 }

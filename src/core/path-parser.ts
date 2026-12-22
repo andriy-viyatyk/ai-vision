@@ -1,11 +1,13 @@
 /**
  * The `call` path grammar:
  *
- *   path     := "" | segment ( "." segment )*
+ *   path     := "" | ( segment | item+ ) ( "." segment )*
  *   segment  := identifier suffix* | "$help" | "$describe"
+ *   item     := "[" json-index "]"
  *   suffix   := "[" json-index "]" | "(" json-args ")"
  *
- * `pages[2].editor.rows` → member(pages) index(2) call(editor, []) member(rows).
+ * `pages[2].editor().rows` → member(pages) index(2) call(editor, []) member(rows).
+ * A path starts with an item when the root itself has items: `[0].title`.
  * Indexes and arguments are JSON literals (`2`, `"abc"`, `true`, `{"a":1}`); arguments are
  * comma-separated. Large or awkward values travel in the tool's `args`/`value` parameters, never in
  * the path — the grammar is deliberately small.
@@ -96,15 +98,17 @@ class PathParser {
 
     parse(): PathSegment[] {
         const segments: PathSegment[] = [];
-        for (;;) {
-            this.parseSegment(segments);
-            if (this.position >= this.source.length) return segments;
+        while (this.source[this.position] === "[") segments.push({ type: "index", key: this.readIndex() });
+        if (segments.length === 0) this.parseSegment(segments);
+        while (this.position < this.source.length) {
             if (this.source[this.position] !== ".") {
                 throw new PathSyntaxError(`Expected "." or end of path, found "${this.source[this.position]}"`, this.position);
             }
             this.position++;
             if (this.position >= this.source.length) throw new PathSyntaxError("Path ends with \".\"", this.position);
+            this.parseSegment(segments);
         }
+        return segments;
     }
 
     private parseSegment(segments: PathSegment[]): void {

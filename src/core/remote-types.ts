@@ -70,10 +70,12 @@ export type IAiRemoteResponse =
         readonly result?: unknown;
         /**
          * How many keys of the request's `into` were followed; `result` is what is there. Fewer than
-         * asked: the next key does not exist, and `result` is an empty stand-in. Absent: `into` was
-         * not looked at, and `result` is the whole value of `path`.
+         * asked: the next key does not exist, and `missing` says why. Absent: `into` was not looked
+         * at, and `result` is the whole value of `path`.
          */
         readonly into?: number;
+        /** In place of `result`, when a key of `into` does not exist: what is there instead. Added in 2.0. */
+        readonly missing?: string;
         readonly truncated?: boolean;
         readonly totalLength?: number;
         readonly shown?: number;

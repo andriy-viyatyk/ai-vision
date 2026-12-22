@@ -366,7 +366,7 @@ class Shaper {
     private open<R>(value: unknown, use: (shown: Atom | Entries) => R): R {
         if (value === undefined || value === null) return use(null);
         if (typeof value === "function") {
-            return use(new Entries(standIn("function", "Call it with () — see the members list for its signature.")));
+            return use(new Entries(standIn("function", "Only a method in a member list can be called.")));
         }
         if (typeof value !== "object") return use(atomOf(value as Parameters<typeof atomOf>[0]));
         if (this.around.has(value)) return use(new Entries(standIn("circular")));

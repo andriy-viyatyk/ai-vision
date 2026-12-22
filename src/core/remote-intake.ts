@@ -261,6 +261,7 @@ export function parseRemoteResponse(value: unknown): IAiRemoteResponse {
             ok: true,
             ...("result" in value ? { result: asRemoteData(value.result) } : {}),
             ...optional("into", count(value.into)),
+            ...optional("missing", line(value.missing, REMOTE_LIMITS.error)),
             ...cutFlags(value),
         };
     }

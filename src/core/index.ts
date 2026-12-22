@@ -3,7 +3,7 @@ export * from "./resolver.js";
 export * from "./path-parser.js";
 export * from "./hint.js";
 export * from "./help-search.js";
-export * from "./member-suggestion.js";
+export { findMemberSuggestions, formatSuggestions } from "./member-suggestion.js";
 export { DEFAULT_MAX_LENGTH, shapeResult } from "./result-shaper.js";
 export type { IShapedResult } from "./result-shaper.js";
 export * from "./argument-validation.js";

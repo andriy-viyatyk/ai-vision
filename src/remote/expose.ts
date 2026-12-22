@@ -1,18 +1,15 @@
 import {
     AI_VISION_HOST_SIGNAL,
     AI_VISION_SCHEMA_VERSION,
-    buildDescription,
-    buildHelp,
     errCode,
     errMessage,
-    formatPath,
     getAiVision,
     parsePath,
 } from "../core/index.js";
-import { assertAppName, isLiveChildMember, memberInBrackets, memberSegment, readItem, readMember } from "../core/node-access.js";
+import { isCollection, readItem, readMember } from "../core/node-access.js";
 import { parseChildren } from "../core/remote-intake.js";
-import { shapeResult } from "../core/result-shaper.js";
-import { emptyLike, followShown, shownValue } from "../core/shown-content.js";
+import { lengthLimit, shapeResult } from "../core/result-shaper.js";
+import { splitPath, Walk } from "../core/walk.js";
 import type {
     IAiHostSignal,
     IAiElementDeclaration,
@@ -52,7 +49,6 @@ declare global {
 }
 
 type SuccessResponse = Extract<IAiRemoteResponse, { ok: true }>;
-type ParsedPath = ReturnType<typeof parsePath>;
 
 /** The version of the last model this script published. A model that takes the place of another
  *  counts on, also when the other one was disposed first. */
@@ -129,62 +125,22 @@ export function expose(root: object, options: IExposeOptions = {}): IAiVisionRem
     async function handleRequest(modelRoot: object, request: IAiRemoteRequest): Promise<IAiRemoteResponse> {
         if (disposed) return { ok: false, error: "The AiVision remote has been disposed." };
         try {
-            if (request.action === "ai:children") {
-                const node = await resolvePath(modelRoot, request.path);
-                assertNotRestricted(node);
-                const descriptor = getAiVision(node);
-                return childrenAnswer(descriptor?.children ? await descriptor.children() : [], onWarning);
-            }
-
-            if (request.action === "ai:elements" || request.action === "ai:highlight") {
-                const node = await resolvePath(modelRoot, request.path);
-                assertNotRestricted(node);
-                const descriptor = getAiVision(node);
-                const name = request.action === "ai:elements" ? "elements" : "highlight";
-                const provided = descriptor?.provide?.(name)
-                    ?? (descriptor?.members.some(member => member.name === name) ? { value: readMember(node, descriptor, name) } : undefined);
-                if (!provided) throw new Error(request.action + " is not available at " + request.path + ".");
-                if (request.action === "ai:highlight") {
-                    if (typeof provided.value !== "function") throw new Error("The remote highlight member is not callable.");
-                    const result = await (provided.value as (name: string, message?: string) => unknown).call(
-                        node,
-                        request.name ?? "",
-                        request.message,
-                    );
-                    return shapedSuccess(result, request.maxLength);
+            const walk = new Walk(modelRoot, lengthLimit(request.maxLength));
+            switch (request.action) {
+                case "ai:children": {
+                    const descriptor = await nodeAt(walk, request.path);
+                    return childrenAnswer(await descriptor?.children?.() ?? [], onWarning);
                 }
-                return shapedSuccess(await provided.value, request.maxLength);
+                case "ai:elements":
+                case "ai:highlight":
+                    return await screenAnswer(walk, request);
+                case "ai:set":
+                    return await setAnswer(walk, request);
+                case "ai:invoke":
+                    return await invokeAnswer(walk, request);
+                default:
+                    return await readAnswer(walk, request);
             }
-
-            const segments = parsePath(request.path);
-            if (request.action === "ai:set") {
-                const last = segments.at(-1);
-                if (!last || last.type !== "member") throw new Error("A set request must end in a property name.");
-                const parent = await resolvePath(modelRoot, segments.slice(0, -1));
-                assertNotRestricted(parent);
-                const descriptor = getAiVision(parent);
-                const member = descriptor?.members.find(item => item.name === last.name);
-                if (descriptor && !member) throw new Error('"' + last.name + '" is not a declared member of ' + descriptor.kind + ".");
-                if (descriptor && !member?.writable) throw new Error('"' + last.name + '" is not writable on ' + descriptor.kind + ".");
-                assertAppName(parent, last.name);
-                const currentValue = (parent as Record<string, unknown>)[last.name];
-                const incomingIsStructured = typeof request.value === "object" && request.value !== null;
-                const valueToAssign = incomingIsStructured && typeof currentValue === "string"
-                    ? JSON.stringify(request.value, null, 2)
-                    : request.value;
-                (parent as Record<string, unknown>)[last.name] = valueToAssign;
-                return shapedSuccess({ ok: true }, request.maxLength);
-            }
-
-            if (request.action === "ai:invoke") {
-                const result = await invokePath(modelRoot, request.path, request.args ?? []);
-                return await answerInto(result, request)
-                    ?? shapedSuccess(result, request.maxLength);
-            }
-
-            const resolved = await resolvePath(modelRoot, request.path);
-            return await answerInto(resolved, request)
-                ?? shapedSuccess(await shownValue(resolved), request.maxLength);
         } catch (error) {
             const code = errCode(error);
             return { ok: false, error: errMessage(error), ...(code ? { code } : {}) };
@@ -245,7 +201,7 @@ function describeNode(
             }
             if (remoteFields.indexable === true) {
                 itemShape = nestedShape?.item
-                    ?? (nestedDescriptor ? describeIndexedItem(nestedDescriptor, onWarning, visiting) : undefined);
+                    ?? (nestedDescriptor ? describeIndexedItem(nested, nestedDescriptor, onWarning, visiting) : undefined);
             }
             const memberShape: IAiMemberShape = {
                 name: member.name,
@@ -269,9 +225,8 @@ function describeNode(
 
     const help = resolveHelp(descriptor, onWarning);
     const elements = descriptor.elements?.map(copyElement);
-    const item = descriptor.index
-        ? describeIndexedItem(descriptor, onWarning, visiting)
-        : undefined;
+    const indexable = descriptor.index !== undefined || isCollection(target);
+    const item = indexable ? describeIndexedItem(target, descriptor, onWarning, visiting) : undefined;
     const groups = descriptor.groups?.map(group => ({ key: group.key, title: group.title }));
     const childrenLimit = descriptor.childrenLimit === Infinity
         ? null // JSON has no Infinity; null means "list all"
@@ -286,7 +241,7 @@ function describeNode(
         ...(childrenLimit !== undefined ? { childrenLimit } : {}),
         ...(descriptor.childrenMore !== undefined ? { childrenMore: descriptor.childrenMore } : {}),
         ...(elements ? { elements } : {}),
-        ...(descriptor.index ? { indexable: true } : {}),
+        ...(indexable ? { indexable: true } : {}),
         ...(descriptor.children ? { hasChildren: true } : {}),
         ...(item ? { item } : {}),
     };
@@ -295,6 +250,7 @@ function describeNode(
 }
 
 function describeIndexedItem(
+    target: unknown,
     descriptor: IAiVisionDescriptor,
     onWarning: (message: string) => void,
     visiting: WeakSet<object>,
@@ -302,7 +258,7 @@ function describeIndexedItem(
     // This probe is why descriptor.index() must be a cheap, side-effect-free lookup.
     let item: unknown;
     try {
-        item = descriptor.index?.(0);
+        item = readItem(target, descriptor, 0);
     } catch (error) {
         onWarning("Could not probe an indexed AiVision item for " + descriptor.kind + ": " + errMessage(error));
         return undefined;
@@ -344,97 +300,66 @@ function resolveHelp(descriptor: IAiVisionDescriptor, onWarning: (message: strin
     }
 }
 
-async function resolvePath(root: unknown, path: string | ParsedPath): Promise<unknown> {
-    const segments = typeof path === "string" ? parsePath(path) : path;
-    let current: unknown = root;
-    const walked: ParsedPath = [];
-    for (const segment of segments) {
-        const descriptor = getAiVision(current);
-        if (segment.type === "help") {
-            if (!descriptor) throw new Error('"' + formatPath(walked) + '" has no AiVision descriptor.');
-            return buildHelp(formatPath(walked), descriptor);
-        }
-        // Same placement as `$help`: ahead of the restricted throw, so a restricted node still
-        // describes itself. Keeps a remote model (a board's or a page's) browsable by a viewer.
-        if (segment.type === "describe") {
-            if (!descriptor) throw new Error('"' + formatPath(walked) + '" has no AiVision descriptor.');
-            return buildDescription(formatPath(walked), descriptor);
-        }
-        const restricted = descriptor?.restricted?.();
-        if (restricted) throw new Error(restricted);
-        let name: string;
-        if (segment.type === "index") {
-            // A `Map` is a collection: its keys are items also when the map itself is described.
-            const items = !descriptor?.index && current instanceof Map ? current : undefined;
-            const bracketName = items ? undefined : await memberInBrackets(current, descriptor, segment.key);
-            if (bracketName === undefined) {
-                current = await (items ? items.get(segment.key) : readItem(current, descriptor, segment.key));
-                if (current === undefined) {
-                    throw new Error("No item " + JSON.stringify(segment.key) + ' in "' + (formatPath(walked) || "(root)") + '".');
-                }
-                walked.push(segment);
-                continue;
-            }
-            name = bracketName;
-        } else {
-            name = segment.name;
-        }
-        if (!current || (typeof current !== "object" && typeof current !== "function")) {
-            throw new Error('"' + formatPath(walked) + '" is a primitive value.');
-        }
-        const member = descriptor?.members.find(item => item.name === name);
-        if (descriptor && !member && !await isLiveChildMember(descriptor, name)) {
-            throw new Error('"' + name + '" is not a declared member of ' + descriptor.kind + ".");
-        }
-        const value = readMember(current, descriptor, name);
-        if (segment.type === "call") {
-            if (typeof value !== "function") throw new Error('"' + name + '" is not callable.');
-            current = await (value as (...args: unknown[]) => unknown).apply(current, segment.args);
-        } else {
-            current = value;
-        }
-        walked.push(segment.type === "index" ? memberSegment(name) : segment);
-    }
-    return current;
+// ── Answers ─────────────────────────────────────────────────────────────────────────────────────
+
+async function readAnswer(walk: Walk, request: IAiRemoteRequest): Promise<SuccessResponse> {
+    const { steps, about } = splitPath(parsePath(request.path));
+    await walk.follow(steps);
+    if (!about) return valueAnswer(walk, request);
+    const text = await walk.explain(about);
+    if (!text) throw new Error(`"${walk.address}" has no AiVision descriptor.`);
+    return { ok: true, ...text };
 }
 
-async function invokePath(root: object, path: string, args: readonly unknown[]): Promise<unknown> {
-    const segments = parsePath(path);
-    if (!segments.length) throw new Error("An invoke request needs a method path.");
+async function invokeAnswer(walk: Walk, request: IAiRemoteRequest): Promise<SuccessResponse> {
+    const segments = parsePath(request.path);
     const last = segments.at(-1);
-    if (!last || last.type !== "member") return resolvePath(root, segments);
-    const parent = await resolvePath(root, segments.slice(0, -1));
-    assertNotRestricted(parent);
-    const descriptor = getAiVision(parent);
-    const member = descriptor?.members.find(item => item.name === last.name);
-    if (descriptor && (!member || member.kind !== "method")) {
-        throw new Error('"' + last.name + '" is not a declared method.');
-    }
-    const value = readMember(parent, descriptor, last.name);
-    if (typeof value !== "function") throw new Error('"' + last.name + '" is not callable.');
-    return (value as (...args: unknown[]) => unknown).apply(parent, Array.from(args));
+    if (last?.type !== "member" && last?.type !== "call") throw new Error("An invoke request needs a method path.");
+    const { steps } = splitPath(segments);
+    await walk.follow(last.type === "call" ? steps : [
+        ...steps.slice(0, -1),
+        { type: "call", name: last.name, args: [...request.args ?? []] },
+    ]);
+    return valueAnswer(walk, request);
 }
 
-function assertNotRestricted(node: unknown): void {
-    const restricted = getAiVision(node)?.restricted?.();
+async function setAnswer(walk: Walk, request: IAiRemoteRequest): Promise<SuccessResponse> {
+    const { steps } = splitPath(parsePath(request.path));
+    const last = steps.at(-1);
+    if (last?.type !== "member") throw new Error("A set request must end in a property name.");
+    await walk.follow(steps.slice(0, -1));
+    await walk.assign(last.name, request.value);
+    return { ok: true, result: { ok: true } };
+}
+
+async function screenAnswer(walk: Walk, request: IAiRemoteRequest): Promise<SuccessResponse> {
+    const descriptor = await nodeAt(walk, request.path);
+    const name = request.action === "ai:elements" ? "elements" : "highlight";
+    const provided = descriptor?.provide?.(name)
+        ?? (descriptor?.members.some(member => member.name === name) ? { value: readMember(walk.current, descriptor, name) } : undefined);
+    if (!provided) throw new Error(request.action + " is not available at " + request.path + ".");
+    if (name === "elements") return { ok: true, ...shapeResult(await provided.value, request.maxLength) };
+    if (typeof provided.value !== "function") throw new Error("The remote highlight member is not callable.");
+    const show = provided.value as (name: string, message?: string) => unknown;
+    const result = await show.call(walk.current, request.name ?? "", request.message);
+    return { ok: true, ...shapeResult(result, request.maxLength) };
+}
+
+/** Walks to a node that something is asked about, unless it is restricted. */
+async function nodeAt(walk: Walk, path: string): Promise<IAiVisionDescriptor | undefined> {
+    await walk.follow(splitPath(parsePath(path)).steps);
+    const restricted = walk.descriptor?.restricted?.();
     if (restricted) throw new Error(restricted);
+    return walk.descriptor;
 }
 
-function shapedSuccess(value: unknown, maxLength: number | undefined): SuccessResponse {
-    return { ok: true, ...shapeResult(value, maxLength) };
-}
-
-/**
- * The answer for the keys of `request.into`, or `undefined` when there are none. A key that does not
- * exist is not an error here: the host has the whole path and says it in its own words, from an
- * empty stand-in for the value that was reached.
- */
-async function answerInto(value: unknown, request: IAiRemoteRequest): Promise<SuccessResponse | undefined> {
-    const { into } = request;
-    if (!Array.isArray(into) || into.length === 0) return undefined;
-    const { value: reached, followed } = await followShown(value, into as readonly (string | number)[]);
-    if (followed < into.length) return { ok: true, result: emptyLike(reached), into: followed };
-    return { ...shapedSuccess(await shownValue(reached), request.maxLength), into: followed };
+/** The value where the walk ended, or what the keys of `request.into` lead to in it. */
+async function valueAnswer(walk: Walk, { into }: IAiRemoteRequest): Promise<SuccessResponse> {
+    if (!Array.isArray(into) || into.length === 0) return { ok: true, ...await walk.read() };
+    const { followed, missing } = await walk.readInto(into as readonly (string | number)[]);
+    return missing === undefined
+        ? { ok: true, ...await walk.read(), into: followed }
+        : { ok: true, into: followed, missing };
 }
 
 /** All children, up to the limit that a host accepts. They are a list of paths, not a value to

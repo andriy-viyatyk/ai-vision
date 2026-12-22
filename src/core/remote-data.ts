@@ -83,6 +83,8 @@ export interface ICutFlags {
 export interface IRemoteAsk {
     readonly into: readonly DataKey[];
     readonly maxLength: number;
+    /** The path calls the member. It matters for a live child, which the shape does not list. */
+    readonly call?: boolean;
 }
 
 export class RemoteAnswer {
@@ -91,6 +93,8 @@ export class RemoteAnswer {
         readonly value: unknown,
         /** How many keys of `IRemoteAsk.into` the remote followed; `value` is what it found there. */
         readonly followed: number,
+        /** Set when the remote has nothing under the next key: the reason, or empty. `value` is void then. */
+        readonly missing: string | undefined,
         readonly flags: ICutFlags,
         /** Asks for the value at `keys` below this one. Absent when asking again would act again. */
         readonly reread?: (keys: readonly DataKey[]) => Promise<RemoteAnswer>,

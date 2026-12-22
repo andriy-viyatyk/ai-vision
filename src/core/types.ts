@@ -148,10 +148,24 @@ export interface IAiVisionDescriptor {
      * condition depends on state (a private browser page, a disabled setting), not on the class.
      */
     restricted?(): string | undefined;
-    /** Makes the node indexable: `pages[2]`, `pages["<id>"]`. Return `undefined` for "no item". */
+    /** Makes the node indexable: `pages[2]`, `pages["<id>"]`. Return `undefined`, or a promise of it,
+     *  for "no item". */
     index?(key: string | number): unknown;
     /** Values for advertised members the target object does not itself implement. */
     provide?(name: string): { value: unknown } | undefined;
+    /**
+     * Assigns a member. With this hook every assignment to a member declared `writable` comes here, and
+     * nothing is written to the object itself. The answer waits for the promise; throw to refuse.
+     * Needed for a writable member whose value comes from `provide()`.
+     */
+    assign?(name: string, value: unknown): void | Promise<void>;
+    /**
+     * What a path may do with values below this node that have no descriptor. `"data"`, the default: read
+     * what a read of them shows, nothing else. `"open"`: also read any property, call and assign, as
+     * before 2.0; this will be removed in 3.0. Nodes further down inherit it. It does not cross
+     * `remote`, and data that came from a remote is never open.
+     */
+    readonly undescribed?: "data" | "open";
     /**
      * Host-specific suggestion for an unknown member name, used instead of the fuzzy name match:
      * the resolver answers `<error> Did you mean <returned text>?`. Return `undefined` to fall back

@@ -162,7 +162,7 @@ const proxy = createRemoteProxy(shape, send);
 const answer = await resolveCall(proxy, { path: "items[0].title" });
 ```
 
-The engine stays on the host and only the shape crosses the boundary. Hint paths stay correct by construction, no string rewriting is needed, and there is one resolver engine and one schema version. The remote party shapes each result before it sends it, so the host asks for exactly what a path names: `items[0].title` is one request that answers with the title, at the `maxLength` of the call, and a cut value keeps its `truncated`, `shown`, `total` or `totalLength`. Hosts should still enforce transport timeouts. A writable proxy assignment is fire-and-forget, so a setter failure is reported through `onError` and becomes visible on a later read.
+The engine stays on the host and only the shape crosses the boundary. Hint paths stay correct by construction, no string rewriting is needed, and there is one resolver engine and one schema version. The remote party shapes each result before it sends it, so the host asks for exactly what a path names: `items[0].title` is one request that answers with the title, at the `maxLength` of the call, and a cut value keeps its `truncated`, `shown`, `total` or `totalLength`. Hosts should still enforce transport timeouts. An assignment waits for the remote's answer, so a refusal is an error of that call. Code of the host assigns with `await proxy.aiVision.assign(name, value)`; the proxy object itself is frozen.
 
 ## Reference
 
@@ -193,8 +193,10 @@ Every exposed node carries `aiVision: IAiVisionDescriptor`:
 | `children` | Optional synchronous or async live child listing; it must be cheap and side-effect free. |
 | `origin` | Optional short name of who wrote this node, when it is not the host, e.g. `page`. The first line of its hint and `$help` and its search results end in `[written by the page]`. `createRemoteProxy` sets it. |
 | `restricted` | Optional synchronous gate returning text; the whole subtree then stops resolving. |
-| `index` | Optional synchronous lookup for `items[3]` or `items["id"]`; `undefined` means no item. |
+| `index` | Optional lookup for `items[3]` or `items["id"]`. It returns the item or a promise of it; `undefined` means no item. |
 | `provide` | Optional synchronous provider for advertised values not implemented on the target. |
+| `assign` | Optional `assign(name, value)`, may be async: every assignment to a `writable` member goes here instead of to the object. Throw to refuse. See [Assigning](#assigning). |
+| `undescribed` | Optional, `"data"` (default) or `"open"`: what a path may do with values below this node that have no descriptor. See [Values without a descriptor](#values-without-a-descriptor). |
 | `suggest` | Optional synchronous function for an unknown member name: return text to answer `<error> Did you mean <text>?` instead of the fuzzy name match, or `undefined` to keep the fuzzy match. Line breaks are collapsed. Local descriptors only; it does not cross `remote`. |
 | `elements` | Optional declarations for curated on-screen controls used by search and DOM wiring. |
 | `summarize` | Optional synchronous or async JSON-able instance summary for result shaping. |
@@ -216,13 +218,58 @@ Each `IAiMember` has:
 
 Texts that a hint prints on one line (`kind`, `summary`, `signature`, `caution`, titles, child entries) stay on one line: a line break in them becomes a space. `help` and `overview` keep their lines. An object with an `aiVision` value is a node only when that value has a string `kind` and a `members` array; otherwise it is plain data.
 
-The resolver awaits every hop, including async properties and calls. Discovery metadata is synchronous: `members`, `index`, `provide`, and `restricted` are called synchronously (while `children` and `summarize` may be async). A descriptor member must be declared, unless a live `children()` segment authorizes that child; plain values without descriptors allow ordinary property access.
+### What a path reaches
 
-A name in brackets follows the same rule. On a described node without `index()`, `node["title"]` is the declared member `title`, and a declared name that cannot be written after a dot (`node["my-name"]`) is read this way. Brackets only read: to call a method or assign a property, write its name after a dot.
+A path means the same in `resolveCall`, in a model behind `expose` and in `helpSearch`. Every hop is awaited, including async properties, items and calls. Discovery metadata is synchronous: `members`, `provide`, and `restricted` are called synchronously (while `children`, `index`, `assign` and `summarize` may be async).
+
+On a node with a descriptor, a name must be declared in `members` or be listed by `children()`. The declaration also decides what can be done with it: `()` or `args` call a `method`, never a `property`, and `value` assigns only a `writable` property. A child that is listed with a call, such as `.find("x")`, is a method.
+
+A name in brackets follows the same rule. On a described node without `index()`, `node["title"]` is the declared member `title`, and a declared name that cannot be written after a dot (`node["my-name"]`) is read this way. Items of an array or a `Map` that carries a descriptor need no `index()`. Brackets only read: to call a method or assign a property, write its name after a dot. When the root itself has items, a path starts with one: `[0].title`.
+
+A method that is only named is described, and nothing can follow it but `$help` or `$describe`: `save.x` is an error that says to call it first.
 
 Names that belong to the JavaScript object system and not to the app are refused everywhere in a path: `__proto__`, constructors, the `prototype` of a function, and what every object or function inherits. Data or members of your own with such a name are not affected.
 
-Give arguments once. Literals in the path (`save(5)`) together with a different `args` are an error, and nothing is called.
+Give arguments once. Literals in the path (`save(5)`) together with a different `args` are an error, and nothing is called. A request with `args` never ends silently without a call: where there is no method it is an error, and on a value that can be read the answer is the value with a `warning`.
+
+### Values without a descriptor
+
+What a member returns is often plain data: rows, settings, the result of a method. Below such a value a path **only reads, and only what a read of the whole value shows**: entries of plain objects, arrays, maps and sets, and the `length` of a list.
+
+```text
+rows[2500].title       the title
+rows.length            the number of rows
+settings.themee        No property "themee" in "settings". Did you mean "theme"?
+rows.slice(0, 5)       "slice" was not called: "rows" is plain data, and a path calls only the methods that a node declares.
+settings.theme = …     "theme" cannot be assigned: "settings" is plain data, not a node of the model.
+db.password            No property "password" in "db". It is an undescribed Db, so a path cannot look inside it.
+```
+
+So an instance of a class, its methods and inherited names stay closed until the app describes them. To open something, declare it: give the object an `aiVision` descriptor (or `registerAiVision` for a class you do not own), or add a method or a `writable` member to the node that holds it. A described node inside plain data, such as an array of nodes, is a node like any other.
+
+**`undescribed: "open"`** on a descriptor restores the behavior before 2.0 for the values below that node, and below every node further down that does not set the field itself: a path may also read any other property, call methods and assign, and `()` calls a declared `property` whose value is a function. It is there for the move to 2.0 and will be removed in 3.0. The descriptor carries it, so it holds in `resolveCall`, `expose` and `helpSearch` alike. It does not cross the wire, and data that came from a remote is never open.
+
+### Assigning
+
+An agent assigns with `value` to a member that is declared `writable`. The value is written to the object itself, or handed to the descriptor's `assign(name, value)` when there is one:
+
+```js
+const descriptor = {
+    kind: "Editor",
+    summary: "A document editor.",
+    members: [{ name: "zoom", kind: "property", summary: "Zoom in percent.", writable: true }],
+    provide: name => name === "zoom" ? { value: view.zoom } : undefined,
+    assign: async (name, value) => {
+        if (typeof value !== "number") throw new Error("zoom is a number.");
+        await view.setZoom(value);
+    },
+};
+```
+
+- With `assign`, nothing is written to the object. It gets every `writable` member of the node, so handle each of them.
+- The answer is `{ ok: true }` only after the promise resolves. What it throws is the error of the call, with its `code`.
+- A `writable` member whose value comes only from `provide` needs `assign`; without it the assignment is an error.
+- When the member holds a text and an object or array arrives, it is written as JSON text: clients parse a text that happens to be JSON.
 
 ### Member help
 
@@ -337,13 +384,13 @@ to change, whereas the `$describe` shape is a contract. Hosts are advised not to
 
 `IAiVisionShape` is `{ schemaVersion, root }`. An `IAiNodeShape` contains `kind`, `summary`, optional `overview` and resolved `help`, `members`, optional `groups`, `childrenLimit` (`null` for "list all", since JSON has no `Infinity`) and `childrenMore`, optional element declarations, `indexable`, `hasChildren`, and an optional `item` shape. An `IAiMemberShape` contains the `IAiMember` fields (including the optional `help` and `group`) plus optional `indexable`, `timeoutMs`, nested `node`, and indexed `item`. Values, functions, and live children are fetched per request; the shape contains structure only.
 
-The wire request is `IAiRemoteRequest`: `{ action, path, into?, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, into?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
+The wire request is `IAiRemoteRequest`: `{ action, path, into?, args?, value?, maxLength?, timeoutMs?, view?, name?, message? }`, where `action` is one of `ai:get`, `ai:set`, `ai:invoke`, `ai:children`, `ai:elements`, or `ai:highlight`. A success `IAiRemoteResponse` is `{ ok: true, result?, into?, missing?, truncated?, totalLength?, shown?, total? }`; an error is `{ ok: false, error, code? }`, where `code` is the thrown error's own string `code`; `createRemoteProxy` rethrows it as an `Error` with that `code`, so the host resolver keeps it (see [Errors](#errors)).
 
 | Resolver operation | Request | Remote operation |
 |---|---|---|
 | Read property | `ai:get { path }` | Walk segments and return the value. |
 | Read inside a value | `ai:get { path, into }`, `ai:invoke { path, args, into }` | The same, then follow the keys of `into` in the value. |
-| Assign property | `ai:set { path, value }` | Walk and assign a declared writable member. |
+| Assign property | `ai:set { path, value }` | Walk and assign a declared writable member; the host waits for the answer. |
 | Invoke method | `ai:invoke { path, args }` | Walk, call, await, and return. |
 | Index hop | Part of `path`, such as `items[3]` | Use `index()`, an array, or a `Map`. |
 | Live children | `ai:children { path }` | Call `children()`. |
@@ -355,10 +402,11 @@ member that is plain data travels in `into`, a list of keys: `rows[2500].title` 
 `{ action: "ai:get", path: "rows", into: [2500, "title"] }`. Such keys only read, and only what a read of the whole value would
 show: entries of plain objects, arrays, maps and sets, the `length` of a list, and the summary of a described node; never a
 member of a class instance. The answer's `into` is the number of keys that were followed. When it is smaller than asked,
-the next key does not exist and `result` is an empty stand-in. A remote before 1.7 ignores `into` and answers with the whole
+the next key does not exist, and `missing` says what is there instead of a `result`. A remote before 1.7 ignores `into` and answers with the whole
 value; the host then follows the keys itself, and asks again with the full path for something that was cut off.
 
-**Old and new.** Both sides may run different versions of the package within schema major `1`. A complete answer to a path into a
+**Old and new.** Both sides may run different versions of the package within schema major `1`, also 1.x and 2.x. Each side applies its own rules:
+a remote before 2.0 still answers a request that a host writes by hand for the inside of an undescribed value. A complete answer to a path into a
 cut method result needs 1.7 on both sides; with an older remote it is an error that says so.
 
 **What the host accepts.** A remote is another party, so `createRemoteProxy` checks what it sends. It throws for a shape that is

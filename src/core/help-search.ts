@@ -1,9 +1,9 @@
 ﻿import { joinChildPath, parsePath } from "./path-parser.js";
 import { formatMember } from "./hint.js";
-import { isLiveChildMember, memberInBrackets, readItem, readMember } from "./node-access.js";
 import { oneLine, originMark } from "./text.js";
-import { getAiVision, visibleMembers } from "./types.js";
-import type { IAiVisionDescriptor } from "./types.js";
+import { visibleMembers } from "./types.js";
+import type { IAiChild, IAiVisionDescriptor } from "./types.js";
+import { splitPath, Walk } from "./walk.js";
 
 /**
  * Full-text search over the descriptor graph.
@@ -57,13 +57,13 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
     const queryTokens = substantiveTokens.length > 0 ? substantiveTokens : allQueryTokens;
     const candidates: SearchCandidate[] = [];
     const seenKinds = new Set<string>();
-    const queue: Array<{ node: unknown; path: string; depth: number }> = [{ node: root, path: "", depth: 0 }];
+    const queue: Array<{ walk: Walk; path: string; depth: number }> = [{ walk: new Walk(root), path: "", depth: 0 }];
     let visited = 0;
     let traversalOrder = 0;
 
     while (queue.length && visited < MAX_NODES) {
-        const { node, path, depth } = queue.shift()!;
-        const descriptor = getAiVision(node);
+        const { walk, path, depth } = queue.shift()!;
+        const { descriptor } = walk;
         if (!descriptor) continue;
         visited++;
 
@@ -78,12 +78,11 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
             // `node: true` is the author's statement that *reading* this property is safe; a
             // `caution` on it describes what its members do (fs writes), not the read itself.
             if (member.kind !== "property" || member.node !== true) continue;
-            const childNode = await stepTo(node, `.${member.name}`);
-            if (getAiVision(childNode)) {
-                queue.push({ node: childNode, path: joinChildPath(path, `.${member.name}`), depth: depth + 1 });
-            }
+            const next = await stepTo(walk, `.${member.name}`);
+            if (next) queue.push({ walk: next, path: joinChildPath(path, `.${member.name}`), depth: depth + 1 });
         }
-        for (const child of await descriptor.children?.() ?? []) {
+        const children = await descriptor.children?.() ?? [];
+        for (const child of children) {
             const childPath = joinChildPath(path, child.segment);
             const childLine = `${childPath} - ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
             addCandidate(childLine, queryTokens, {
@@ -93,8 +92,8 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
                 origin: "child-entry",
             }, candidates, () => traversalOrder++);
             if (child.restricted) continue;
-            const childNode = await stepTo(node, child.segment);
-            if (childNode !== undefined) queue.push({ node: childNode, path: childPath, depth: depth + 1 });
+            const next = await stepTo(walk, child.segment, children);
+            if (next) queue.push({ walk: next, path: childPath, depth: depth + 1 });
         }
     }
 
@@ -231,38 +230,17 @@ function originRank(origin: IHelpSearchOrigin | undefined): number {
 }
 
 /**
- * Follow one child segment from a node - an index or a single member/call. The node listed the
- * first step itself; every further step has to be declared, as it would be for the resolver.
+ * Follows a member or a child segment from a node, by the rules of any path. `undefined` when it does
+ * not lead to a node.
+ * @param listed the children of the node, when the segment is one of them.
  */
-async function stepTo(node: unknown, segment: string): Promise<unknown> {
+async function stepTo(from: Walk, segment: string, listed?: readonly IAiChild[]): Promise<Walk | undefined> {
     try {
-        const segments = parsePath(segment.startsWith(".") ? segment.slice(1) : `x${segment}`);
-        if (segment.startsWith("[")) segments.shift(); // the synthetic prefix
-        let current: unknown = node;
-        for (const [position, step] of segments.entries()) {
-            if (step.type === "help" || step.type === "describe") return undefined;
-            const descriptor = getAiVision(current);
-            const listed = position === 0;
-            const name = step.type !== "index" ? step.name
-                : listed ? undefined : await memberInBrackets(current, descriptor, step.key);
-            if (step.type === "index" && name === undefined) {
-                current = await readItem(current, descriptor, step.key);
-            } else if (name !== undefined) {
-                const declared = listed || !descriptor
-                    || descriptor.members.some(member => member.name === name)
-                    || await isLiveChildMember(descriptor, name);
-                if (!declared) return undefined;
-                const value = readMember(current, descriptor, name);
-                if (step.type === "call") {
-                    if (typeof value !== "function") return undefined;
-                    current = await (value as (...a: unknown[]) => unknown).apply(current, step.args);
-                } else {
-                    current = await value;
-                }
-            }
-            if (current === undefined || current === null) return undefined;
-        }
-        return current;
+        const { steps, about } = splitPath(parsePath(segment.startsWith(".") ? segment.slice(1) : segment));
+        if (about) return undefined;
+        const walk = from.branch(listed);
+        await walk.follow(steps);
+        return walk.descriptor && walk;
     } catch {
         return undefined;
     }

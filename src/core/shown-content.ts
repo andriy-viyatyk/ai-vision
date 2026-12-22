@@ -1,12 +1,19 @@
 import { errMessage } from "./errors.js";
+import { findNearNames, formatSuggestions } from "./member-suggestion.js";
 import type { DataKey } from "./remote-data.js";
+import { clip, oneLine } from "./text.js";
 import { getAiVision } from "./types.js";
 import { binarySize, isDate, isError, isMap, isPlainObject, isSet } from "./value-kind.js";
 
+/** Longest list of names in a message, longest name in it, and how many names a wrong one is compared with. */
+const MAX_NAMES_TEXT = 300;
+const MAX_NAME_TEXT = 60;
+const MAX_COMPARED_NAMES = 1_000;
+
 /**
  * What a read shows of an object, before any limit: the entries of plain data, a text, or a short
- * stand-in for something that is not data. `result-shaper.ts` prints it, and `followShown` takes the
- * steps of a path inside it, so a path reaches exactly what an agent can see.
+ * stand-in for something that is not data. `result-shaper.ts` prints it, and the steps of a path
+ * inside it go through `dataEntry`, so a path reaches exactly what an agent can see.
  */
 export interface IContent {
     /** The names of the entries. Absent for a list, whose entries are numbered. */
@@ -68,32 +75,14 @@ function namesOf(keys: readonly unknown[]): string[] | undefined {
 // ── The steps of a path inside it ───────────────────────────────────────────────────────────────
 
 /**
- * Follows `keys` through what `shapeResult` would show of `value`: entries of plain objects, arrays,
- * maps and sets, and the summary of a described node. Never what a read hides: members of a class
- * instance, functions, inherited names. Stops at the first key that is not there.
+ * The entry `[key]` of undescribed data, `undefined` when a read of the data shows no such entry. This is
+ * all that a path reaches below a value without a descriptor: entries of plain objects, arrays, maps
+ * and sets, and the `length` of a list. Never the inside of a class instance, a function, or an
+ * inherited name.
  */
-export async function followShown(value: unknown, keys: readonly DataKey[]): Promise<{ value: unknown; followed: number }> {
-    let current = await value;
-    let followed = 0;
-    for (const key of keys) {
-        const entry = shownEntry(await shownValue(current), key);
-        if (!entry) break;
-        current = await entry.value ?? null;
-        followed++;
-    }
-    return { value: current, followed };
-}
-
-/** The value itself, or the summary that stands for a described node. */
-export async function shownValue(value: unknown): Promise<unknown> {
-    const descriptor = getAiVision(value);
-    if (!descriptor) return value;
-    return descriptor.summarize ? await descriptor.summarize() : { kind: descriptor.kind };
-}
-
-function shownEntry(value: unknown, key: DataKey): { value: unknown } | undefined {
-    if (typeof value !== "object" || value === null) return undefined;
-    const content = contentOf(value);
+export function dataEntry(data: unknown, key: DataKey): { readonly value: unknown } | undefined {
+    if (typeof data !== "object" || data === null) return undefined;
+    const content = contentOf(data);
     if (typeof content === "string" || content.standIn) return undefined;
     if (!content.keys) {
         if (key === "length") return { value: content.total };
@@ -102,14 +91,52 @@ function shownEntry(value: unknown, key: DataKey): { value: unknown } | undefine
             : undefined;
     }
     const position = content.keys.indexOf(String(key));
-    const entry = position < 0 ? undefined : content.at(position);
-    return position < 0 || typeof entry === "function" ? undefined : { value: entry };
+    if (position < 0) return undefined;
+    const value = content.at(position);
+    return typeof value === "function" ? undefined : { value };
 }
 
-/** An empty value of the same form, for an answer that says only "it is not in here". */
-export function emptyLike(value: unknown): unknown {
-    if (typeof value !== "object" || value === null) return null;
-    const content = contentOf(value);
-    if (typeof content === "string") return null;
-    return content.keys ? {} : [];
+/** Why data has no entry `[key]`, and what it has instead: a sentence for the agent. */
+export function noEntryReason(data: unknown, key: DataKey): string {
+    const content = typeof data === "object" && data !== null ? contentOf(data) : "";
+    if (typeof content === "string") return `It is ${kindOfData(data)}.`;
+    if (content.standIn) return `It is ${kindOfData(data)}, so a path cannot look inside it.`;
+    const { keys, total } = content;
+    if (total === 0) return "It is empty.";
+    if (!keys) return `It has ${total} ${total === 1 ? "item" : "items"}.`;
+    const name = String(key);
+    if (keys.includes(name)) return "It is a function in plain data; a path reads data only.";
+    const near = name.length <= MAX_NAME_TEXT ? findNearNames(name, keys.slice(0, MAX_COMPARED_NAMES)) : [];
+    return near.length ? `Did you mean ${formatSuggestions(near)}?` : `It has: ${listOf(keys)}.`;
+}
+
+/** What an undescribed value is, in a sentence: `plain data`, `an undescribed Db`. */
+export function kindOfData(data: unknown): string {
+    if (data === null || data === undefined) return "empty (null)";
+    if (typeof data === "function") return "a function";
+    if (typeof data !== "object") return `a ${typeof data}`;
+    const content = contentOf(data);
+    if (typeof content === "string") return "a date";
+    return content.standIn ? `an undescribed ${String(content.at(0))}` : "plain data";
+}
+
+/** The first names, and how many more there are. */
+function listOf(names: readonly string[]): string {
+    const shown: string[] = [];
+    let room = MAX_NAMES_TEXT;
+    for (const name of names) {
+        const text = clip(oneLine(name), MAX_NAME_TEXT);
+        room -= text.length + 2;
+        if (room < 0) break;
+        shown.push(text);
+    }
+    const rest = names.length - shown.length;
+    return shown.join(", ") + (rest > 0 ? ` and ${rest} more` : "");
+}
+
+/** The value itself, or the summary that stands for a described node. */
+export async function shownValue(value: unknown): Promise<unknown> {
+    const descriptor = getAiVision(value);
+    if (!descriptor) return value;
+    return descriptor.summarize ? await descriptor.summarize() : { kind: descriptor.kind };
 }
