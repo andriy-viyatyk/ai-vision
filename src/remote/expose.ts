@@ -179,7 +179,8 @@ async function readAnswer(walk: Walk, request: IAiRemoteRequest): Promise<Succes
     if (!about) return valueAnswer(walk, request, request.nodes === true);
     const text = await walk.explain(about);
     if (!text) throw new Error(`"${walk.address}" has no AiVision descriptor.`);
-    return { ok: true, ...text };
+    const { seen: _hostOnly, ...answer } = text;
+    return { ok: true, ...answer };
 }
 
 async function invokeAnswer(walk: Walk, request: IAiRemoteRequest): Promise<SuccessResponse> {

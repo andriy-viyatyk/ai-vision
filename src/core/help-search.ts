@@ -13,7 +13,8 @@ import { splitPath, Walk } from "./walk.js";
  * Walks from the root through `children()` and through properties a descriptor marked `node: true`,
  * so the walk is side-effect free by construction: it visits only what a node declared safe. It never calls: a child
  * that is listed with a call (`.find("x")`) is a result, but the search does not look behind it.
- * Results are ranked by query coverage, exact-word matches, hit origin, then concrete instance path.
+ * A member is one result, however many texts of it match and however many nodes have it. Results are ranked by where
+ * the words of the query stand (see `WEIGHTS`), by how rare they are in this tree, and by how many of them match.
  *
  * A node that fails costs only itself, and a tree that is too large is searched in part. In both cases the
  * last entry of the answer says which paths were left out, because an agent takes an empty list for "there is no such thing".
@@ -28,19 +29,40 @@ export interface IHelpSearchHit {
     matchedLine: string;
     /** The descriptor data that produced this result. */
     origin?: IHelpSearchOrigin;
+    /** Other nodes that have the same member: its path on each of them, at most 5. */
+    alsoAt?: string[];
 }
 
-interface SearchCandidate {
-    hit: IHelpSearchHit;
-    matchedTokens: number;
-    exactTokens: number;
-    traversalOrder: number;
+/** One thing that can be found, with its texts. */
+interface SearchEntry {
+    /** Where it is: more than one place for a member that several kinds share. */
+    readonly places: { readonly path: string; readonly kind: string; readonly about: Words }[];
+    /** The words of its name; none when it has no name of its own. */
+    readonly name: Words;
+    readonly line: string;
+    readonly lineWords: Words;
+    readonly origin: IHelpSearchOrigin;
+    /** Help lines, read when they match better than the line does. */
+    readonly help: readonly { readonly text: string; readonly words: Words }[];
+    /** The path of a result that only the help explains. */
+    readonly helpPath?: string;
+    readonly written: string;
 }
 
-interface MatchScore {
-    matchedTokens: number;
-    exactTokens: number;
-}
+type Words = ReadonlySet<string>;
+
+/**
+ * What a word of the query is worth by where it stands. The name of a member says best what it is for. `about` is the kind
+ * and summary of the node: it finds nothing alone, but it prefers the `click` of a web page for "click in a web page".
+ */
+const WEIGHTS = { name: 3, line: 1.5, help: 1, about: 0.6 } as const;
+/** A word that only begins with the word of the query, as `rows` for `row`. */
+const PREFIX_MATCH = 0.6;
+/** Share of the score that does not depend on how many words of the query match. */
+const COVERAGE_BASE = 0.4;
+/** Share of the name's weight that does not depend on how much of the name the query says: `openFile` before `openFileWithDialog`. */
+const NAME_BASE = 0.7;
+const MAX_PLACES_SHOWN = 5;
 
 /** Nodes that are searched, how far below the root, and how many places are looked at to find them. */
 const MAX_NODES = 300;
@@ -66,18 +88,14 @@ export async function helpSearch(root: unknown, query: string, limit = 20): Prom
     const substantiveTokens = allQueryTokens.filter(token => !STOP_WORDS.has(token));
     // Keep short all-stop-word searches useful (for example, searching for "to").
     const queryTokens = substantiveTokens.length > 0 ? substantiveTokens : allQueryTokens;
-    const candidates: SearchCandidate[] = [];
-    const collect: Collect = (text, hit) => addCandidate(text, queryTokens, hit, candidates);
-    const { failed, beyond } = await searchTree(root, collect);
+    const entries = new Map<string, SearchEntry>();
+    const { failed, beyond } = await searchTree(root, entries);
 
-    candidates.sort(compareCandidates);
     const boundedLimit = Number.isFinite(limit) ? Math.max(1, limit) : 20;
-    const hits = dedupe(candidates).slice(0, boundedLimit).map(candidate => candidate.hit);
+    const hits = rank([...entries.values()], queryTokens).slice(0, boundedLimit);
     const note = incompleteNote(failed, beyond);
     return note ? [...hits, note] : hits;
 }
-
-type Collect = (searchableText: string, hit: IHelpSearchHit) => void;
 
 /** A place that the search still has to look at. */
 interface Place {
@@ -87,8 +105,8 @@ interface Place {
     enter(): Promise<Walk | undefined>;
 }
 
-/** Gives the texts of every node that it reaches to `collect`, nearest nodes first. Returns the paths it left out. */
-async function searchTree(root: unknown, collect: Collect): Promise<{ readonly failed: string[]; readonly beyond: string[] }> {
+/** Adds what every node that it reaches has to `entries`, nearest nodes first. Returns the paths it left out. */
+async function searchTree(root: unknown, entries: Map<string, SearchEntry>): Promise<{ readonly failed: string[]; readonly beyond: string[] }> {
     const failed: string[] = [];
     const beyond: string[] = [];
     const visited = new Set<unknown>();
@@ -113,7 +131,7 @@ async function searchTree(root: unknown, collect: Collect): Promise<{ readonly f
                 continue;
             }
             nodes++;
-            collectNode(path, descriptor, collected, collect);
+            collectNode(path, descriptor, collected, entries);
             if (descriptor.restricted?.()) continue;
             for (const member of visibleMembers(descriptor.members)) {
                 // `node: true` is the author's statement that *reading* this property is safe; a
@@ -124,13 +142,8 @@ async function searchTree(root: unknown, collect: Collect): Promise<{ readonly f
             const children = await descriptor.children?.() ?? [];
             for (const child of children) {
                 const childPath = joinChildPath(path, child.segment);
-                const childLine = `${childPath} - ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
-                collect(childLine, {
-                    path: childPath,
-                    kind: child.kind,
-                    matchedLine: childLine + originMark(descriptor.origin),
-                    origin: "child-entry",
-                });
+                const line = `${childPath} - ${oneLine(child.kind)}: ${oneLine(child.summary)}`;
+                addEntry(entries, { path: childPath, kind: child.kind }, { line, origin: "child-entry", written: originMark(descriptor.origin) });
                 if (!child.restricted) queue.push({ path: childPath, depth: depth + 1, enter: () => stepTo(walk, child.segment, children) });
             }
         } catch {
@@ -175,94 +188,166 @@ function pathList(paths: readonly string[]): string {
 }
 
 /**
- * The texts of one node. A text that all nodes of a kind share is collected once: a member match on Page reads the
- * same for every page.
+ * The texts of one node. What all nodes of a kind share is collected once: a member match on Page reads the same for
+ * every page. A member that another kind has too gets one more place.
  */
-function collectNode(path: string, descriptor: IAiVisionDescriptor, collected: Set<string>, collectHit: Collect): void {
+function collectNode(path: string, descriptor: IAiVisionDescriptor, collected: Set<string>, entries: Map<string, SearchEntry>): void {
     const written = originMark(descriptor.origin);
-    const isFirst = (key: string): boolean => !collected.has(key) && !!collected.add(key);
-    const collect: Collect = (text, hit) => {
-        if (isFirst(JSON.stringify([descriptor.kind, written, hit.origin, text]))) collectHit(text, hit);
-    };
     const nodeLine = `${oneLine(descriptor.kind)} - ${oneLine(descriptor.summary)}`;
+    const about = wordsOf(nodeLine);
+    const add = (at: string, texts: EntryTexts): void => addEntry(entries, { path: at, kind: descriptor.kind, about }, { ...texts, written });
+
     // An app may put the title of a document into the summary. The entry in the list of children has it already.
-    if (isFirst(memberListSeenKey(descriptor))) {
-        collect(nodeLine, { path: path || "(root)", kind: descriptor.kind, matchedLine: nodeLine + written, origin: "kind-summary" });
-    }
+    const listKey = memberListSeenKey(descriptor);
+    if (!collected.has(listKey)) add(path || "(root)", { line: nodeLine, origin: "kind-summary" });
+    collected.add(listKey);
 
     for (const member of visibleMembers(descriptor.members)) {
-        const line = formatMember(member).trim();
-        collect(`${member.name} ${line}`, {
-            path: joinChildPath(path, member.kind === "method" ? `${member.name}()` : member.name),
-            kind: descriptor.kind,
-            matchedLine: line + written,
+        add(joinChildPath(path, member.kind === "method" ? `${member.name}()` : member.name), {
+            name: member.name,
+            line: formatMember(member).trim(),
             origin: "member",
+            help: member.help,
+            helpPath: `${joinChildPath(path, member.name)}.$help`,
         });
-        // A member's own help is indexed like a node's help: per line, in the lowest origin tier,
-        // pointing at the `$help` path that shows it.
-        for (const helpLine of member.help?.split("\n") ?? []) {
-            if (!helpLine.trim()) continue;
-            collect(`${member.name} ${helpLine}`, {
-                path: `${joinChildPath(path, member.name)}.$help`,
-                kind: descriptor.kind,
-                matchedLine: helpLine.trim() + written,
-                origin: "help-text",
-            });
-        }
     }
 
     // A request like "where do I change the language" is about a control on screen, not about the
     // property that sets it. Without this, `helpSearch` answers only `page.language` and the agent
     // never finds the button it was asked to point at.
     for (const element of descriptor.elements ?? []) {
-        const matchedText = `${element.name} ${element.purpose}${element.where !== undefined ? ` ${element.where}` : ""}`;
-        const line = element.where === undefined
-            ? `element "${element.name}" - ${element.purpose}`
-            : `element "${element.name}" - ${element.purpose}; where: ${element.where}`;
-        collect(matchedText, {
-            path: joinChildPath(path, "elements"),
-            kind: descriptor.kind,
-            matchedLine: `${line} Show it to the user with ${joinChildPath(path, `highlight("${element.name}")`)}.${written}`,
+        const where = element.where === undefined ? "" : `; where: ${element.where}`;
+        add(joinChildPath(path, "elements"), {
+            name: element.name,
+            line: `element "${element.name}" - ${element.purpose}${where}`,
+            shown: ` Show it to the user with ${joinChildPath(path, `highlight("${element.name}")`)}.`,
             origin: "element",
         });
     }
 
     const help = typeof descriptor.help === "function" ? descriptor.help() : descriptor.help;
-    if (help) {
-        for (const line of help.split("\n")) {
-            if (!line.trim()) continue;
-            collect(line, {
-                path: path ? `${path}.$help` : "$help",
-                kind: descriptor.kind,
-                matchedLine: line.trim() + written,
-                origin: "help-text",
-            });
-        }
+    if (help?.trim()) {
+        const helpPath = path ? `${path}.$help` : "$help";
+        add(helpPath, { line: "", origin: "help-text", help, helpPath });
     }
 }
 
-function addCandidate(
-    searchableText: string,
-    queryTokens: string[],
-    hit: IHelpSearchHit,
-    candidates: SearchCandidate[],
-): void {
-    const score = scoreMatch(searchableText, queryTokens);
-    if (!score) return;
-    candidates.push({ hit, ...score, traversalOrder: candidates.length });
+interface EntryTexts {
+    readonly name?: string;
+    readonly line: string;
+    /** Printed after the line, but not searched. */
+    readonly shown?: string;
+    readonly origin: IHelpSearchOrigin;
+    readonly help?: string;
+    readonly helpPath?: string;
+    readonly written?: string;
 }
 
-function scoreMatch(text: string, queryTokens: string[]): MatchScore | undefined {
-    const indexedTokens = new Set(tokenize(text));
-    let matchedTokens = 0;
-    let exactTokens = 0;
-    for (const queryToken of queryTokens) {
-        const matches = [...indexedTokens].filter(indexedToken => indexedToken.startsWith(queryToken));
-        if (matches.length === 0) continue;
-        matchedTokens++;
-        if (matches.includes(queryToken)) exactTokens++;
+/** Adds an entry, or one more place to the entry with the same texts: once for each kind. */
+function addEntry(entries: Map<string, SearchEntry>, place: { path: string; kind: string; about?: Words }, texts: EntryTexts): void {
+    const { name = "", line, shown = "", origin, help = "", helpPath, written = "" } = texts;
+    const key = JSON.stringify([origin, written, name, line, help]);
+    const { path, kind, about = NO_WORDS } = place;
+    const known = entries.get(key);
+    if (known) {
+        if (!known.places.some(other => other.kind === kind)) known.places.push({ path, kind, about });
+        return;
     }
-    return matchedTokens > 0 ? { matchedTokens, exactTokens } : undefined;
+    entries.set(key, {
+        places: [{ path, kind, about }],
+        name: wordsOf(name),
+        line: line + shown,
+        lineWords: wordsOf(line),
+        origin,
+        help: help.split("\n").filter(text => text.trim()).map(text => ({ text: text.trim(), words: wordsOf(text) })),
+        helpPath,
+        written,
+    });
+}
+
+const NO_WORDS: Words = new Set();
+
+function wordsOf(text: string): Words {
+    return new Set(tokenize(text));
+}
+
+/** 1 for the word itself, less for a longer word that begins with it (or its singular), 0 for none. */
+function matchIn(words: Words, token: string): number {
+    if (words.has(token)) return 1;
+    const singular = token.length > 3 && token.endsWith("s") ? token.slice(0, -1) : token;
+    for (const word of words) if (word.startsWith(token) || word === singular) return PREFIX_MATCH;
+    return 0;
+}
+
+function rank(entries: readonly SearchEntry[], queryTokens: readonly string[]): IHelpSearchHit[] {
+    // A word that many entries have says little about the one that is meant.
+    const rarity = queryTokens.map(token => {
+        const having = entries.filter(({ name, lineWords, help }) =>
+            matchIn(name, token) || matchIn(lineWords, token) || help.some(line => matchIn(line.words, token))).length;
+        return Math.log(1 + entries.length / Math.max(1, having));
+    });
+    const shownPaths = new Set<string>();
+    return entries
+        .map((entry, order) => ({ ...scoreEntry(entry, queryTokens, rarity), order }))
+        .filter(({ score }) => score > 0)
+        // Between equals, a path to something that exists now comes first.
+        .sort((a, b) => b.score - a.score
+            || Number(b.hit.path.includes("[")) - Number(a.hit.path.includes("["))
+            || a.order - b.order)
+        .map(({ hit }) => hit)
+        // A node is there as a member of its parent, as a child and by itself. The controls of a node share one path.
+        .filter(({ path, origin }) => origin === "element" || (!shownPaths.has(path) && !!shownPaths.add(path)));
+}
+
+function scoreEntry(entry: SearchEntry, queryTokens: readonly string[], rarity: readonly number[]): { readonly score: number; readonly hit: IHelpSearchHit } {
+    const weigh = (words: Words): number[] => queryTokens.map((token, index) => matchIn(words, token) * rarity[index]);
+    const sum = (values: readonly number[]): number => values.reduce((total, value) => total + value, 0);
+    const best = <T>(items: readonly T[], words: (item: T) => Words): { item: T; values: number[] } | undefined =>
+        items.map(item => ({ item, values: weigh(words(item)) })).reduce<{ item: T; values: number[] } | undefined>(
+            (found, next) => found && sum(found.values) >= sum(next.values) ? found : next, undefined);
+
+    const place = best(entry.places, ({ about }) => about)!;
+    const help = best(entry.help, ({ words }) => words);
+    const name = weigh(entry.name);
+    const line = weigh(entry.lineWords);
+    const nameWeight = WEIGHTS.name * (NAME_BASE + (1 - NAME_BASE) * namedShare(entry.name, queryTokens));
+
+    let total = 0;
+    let matched = 0;
+    for (let index = 0; index < queryTokens.length; index++) {
+        const own = Math.max(name[index] * nameWeight, line[index] * WEIGHTS.line, (help?.values[index] ?? 0) * WEIGHTS.help);
+        if (own > 0) matched++;
+        total += Math.max(own, place.values[index] * WEIGHTS.about);
+    }
+    const score = matched === 0 ? 0 : total * (COVERAGE_BASE + (1 - COVERAGE_BASE) * matched / queryTokens.length);
+
+    const { path, kind } = place.item;
+    const isInLine = sum(name) + sum(line) > 0;
+    // A help line that has a word of the query which the name and the line lack is shown too.
+    const adds = help && help.values.some((value, index) => value > 0 && !name[index] && !line[index]);
+    const alsoAt = entry.places.filter(other => other !== place.item).slice(0, MAX_PLACES_SHOWN).map(other => other.path);
+    return {
+        score,
+        hit: {
+            path: isInLine || !entry.helpPath ? path : helpPathOf(entry, path),
+            kind,
+            matchedLine: (isInLine ? entry.line + (adds ? ` | ${help.item.text}` : "") : help?.item.text ?? entry.line) + entry.written,
+            origin: isInLine ? entry.origin : "help-text",
+            ...(alsoAt.length ? { alsoAt } : {}),
+        },
+    };
+}
+
+/** The `$help` of a member at the place that is shown. */
+function helpPathOf(entry: SearchEntry, path: string): string {
+    return path === entry.places[0].path && entry.helpPath ? entry.helpPath : `${path.replace(/\(\)$/, "")}.$help`;
+}
+
+/** How much of a name the query says, 0 to 1. */
+function namedShare(name: Words, queryTokens: readonly string[]): number {
+    const parts = [...name].filter(word => ![...name].some(other => other !== word && word.includes(other)));
+    if (parts.length === 0) return 0;
+    return parts.filter(word => queryTokens.some(token => word === token || word.startsWith(token))).length / parts.length;
 }
 
 /** Split punctuation and camelCase, retaining each complete identifier alongside its words. */
@@ -278,28 +363,6 @@ function tokenize(text: string): string[] {
         for (const word of words) tokens.add(word.toLowerCase());
     }
     return [...tokens];
-}
-
-function compareCandidates(a: SearchCandidate, b: SearchCandidate): number {
-    // Coverage is the primary relevance tier; exact word matches break ties above prefixes.
-    return b.matchedTokens - a.matchedTokens
-        || b.exactTokens - a.exactTokens
-        || originRank(b.hit.origin) - originRank(a.hit.origin)
-        || Number(b.hit.path.includes("[")) - Number(a.hit.path.includes("["))
-        || a.traversalOrder - b.traversalOrder;
-}
-
-function originRank(origin: IHelpSearchOrigin | undefined): number {
-    switch (origin) {
-        case "member":
-        case "kind-summary":
-        case "element":
-            return 2;
-        case "child-entry":
-            return 1;
-        default:
-            return 0;
-    }
 }
 
 /**
@@ -319,15 +382,4 @@ async function stepTo(from: Walk, segment: string, listed?: readonly IAiChild[])
         if (error instanceof PathError || error instanceof PathSyntaxError) return undefined;
         throw error;
     }
-}
-
-function dedupe(candidates: SearchCandidate[]): SearchCandidate[] {
-    const seen = new Set<string>();
-    return candidates.filter(candidate => {
-        const { path, matchedLine } = candidate.hit;
-        const key = `${path}|${matchedLine}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-    });
 }

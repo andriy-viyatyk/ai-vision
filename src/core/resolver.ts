@@ -57,6 +57,9 @@ export interface ICallResult {
      *  an approval was needed further on and not given (`reason` is `denied` or `changed`). */
     called?: boolean;
     hint?: IHint;
+    /** What a `$help` answer adds to the session's seen set, as `IHint.seen` does for a hint. `resolveCall` adds it to
+     *  the set it was given; a host that rebuilds the set adds every entry of both. */
+    seen?: readonly string[];
     warning?: string;
     error?: string;
     /** On error: why the library refused. Absent when code of the app or a remote failed. `denied` is the decision of
@@ -73,7 +76,7 @@ export interface ICallResult {
 
 /**
  * Per-session memory of the member lists that the agent has received. A host that rebuilds the set, for example
- * in another process, adds every entry of `hint.seen`.
+ * in another process, adds every entry of `hint.seen` and of `seen`.
  */
 export type SeenKinds = Set<string>;
 
@@ -112,13 +115,16 @@ async function answer(walk: Walk, request: ICallRequest, hints: Hints): Promise<
         return { ...plan, resolvedUpTo: "", ...(hint ? { hint } : {}) };
     }
     const { assigned, warning } = await carryOut(walk, plan);
-    if (plan.about) return { ...await explain(walk, plan.about), ...(warning ? { warning } : {}) };
+    if (plan.about) return { ...await explain(walk, plan.about, hints), ...(warning ? { warning } : {}) };
     return assigned ? { result: { ok: true } } : shown(walk, hints, warning);
 }
 
-async function explain(walk: Walk, about: About): Promise<Answer> {
-    const text = await walk.explain(about);
-    if (text) return text;
+async function explain(walk: Walk, about: About, hints: Hints): Promise<Answer> {
+    const text = await walk.explain(about, hints.sent);
+    if (text) {
+        hints.record(text.seen);
+        return text;
+    }
     const action = about === "help" ? "explain" : "describe";
     return {
         error: `"${walk.address || "(root)"}" has no AiVision descriptor; nothing to ${action}. Its value is shown instead.`,
@@ -189,6 +195,15 @@ class Hints {
         private readonly mode: HintMode,
     ) {}
 
+    /** The member lists that need not be sent again; `undefined` when the agent asks for all of them. */
+    get sent(): ReadonlySet<string> | undefined {
+        return this.mode === "always" ? undefined : this.seenKinds;
+    }
+
+    record(seen: readonly string[] | undefined): void {
+        for (const entry of seen ?? []) this.seenKinds.add(entry);
+    }
+
     node(): Promise<{ readonly hint?: IHint; readonly warning?: string }> {
         return this.build(buildHint);
     }
@@ -216,9 +231,9 @@ class Hints {
                 descriptor,
                 always || !isMemberListSeen(this.seenKinds, descriptor),
                 path === undefined,
-                always ? undefined : this.seenKinds, // "always" prints every shared member group in full
+                this.sent, // "always" prints every shared member group in full
             );
-            for (const entry of hint?.seen ?? []) this.seenKinds.add(entry);
+            this.record(hint?.seen);
             return hint ? { hint } : {};
         } catch (error) {
             return { warning: `The hint for this node could not be built: ${errMessage(error)}` };

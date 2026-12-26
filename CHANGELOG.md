@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0
+
+- **`$help` does not repeat a member list that the session has.** It prints the long-form text and the member names, and says how to get the lines again:
+  `hints: "always"`, or `<member>.$help` for one. A `$help` that prints the list in full now counts as having sent it, so the next hint leaves it out.
+  A `$help` that was cut does not count.
+  *Hosts that rebuild the session set:* also add every entry of the new `seen` of an answer. Without it nothing breaks; the list is sent once more.
+- **`helpSearch` finds the member that is named like the query.** "open a file" gives `openFile` first. Words count by where they stand (name, line, help) and by how rare they are in the
+  tree, and the kind and summary of the node decide between equals.
+- **`helpSearch` lists a member once**, not once for its line, once for each line of its help and once for each kind that shares it. The new `alsoAt` of a result has the other paths.
+
 ## 2.0.0
 
 **Breaking.** A path reaches only what the app declared, and an answer never looks like success when nothing happened. The wire format is

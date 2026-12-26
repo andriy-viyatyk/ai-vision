@@ -564,8 +564,12 @@ export class Walk {
         return shapeResult(await shownValue(this.current), maxLength);
     }
 
-    /** `$help` or `$describe` of this place; `undefined` when it has no descriptor and no help of its own. */
-    async explain(about: About): Promise<IShapedResult | undefined> {
+    /**
+     * `$help` or `$describe` of this place; `undefined` when it has no descriptor and no help of its own.
+     * @param sent the session's seen set, read only: `$help` prints a member list that is in it as names.
+     *   The `seen` of the answer is what the caller adds to it.
+     */
+    async explain(about: About, sent?: ReadonlySet<string>): Promise<IShapedResult & { readonly seen?: readonly string[] } | undefined> {
         const { descriptor, member, maxLength, address } = this;
         if (about === "describe") {
             if (descriptor) return shapeDescription(await buildDescription(address, descriptor), maxLength);
@@ -575,9 +579,12 @@ export class Walk {
         const ofMember = member && (member.help?.trim() || (this.method && !descriptor))
             ? buildMemberHelp(address, member)
             : undefined;
-        const ofNode = descriptor && await buildHelp(address, descriptor);
-        const text = [ofMember, ofNode].filter(Boolean).join("\n\n");
-        return text ? shapeResult(text, maxLength) : undefined;
+        const ofNode = descriptor && await buildHelp(address, descriptor, sent);
+        const text = [ofMember, ofNode?.text].filter(Boolean).join("\n\n");
+        if (!text) return undefined;
+        const shaped = shapeResult(text, maxLength);
+        // The agent did not get the whole list when the text was cut.
+        return ofNode?.seen.length && !shaped.truncated ? { ...shaped, seen: ofNode.seen } : shaped;
     }
 
     /** What a path to a method shows when nothing calls it. */

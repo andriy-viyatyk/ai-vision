@@ -492,7 +492,18 @@ Details: call with path "$help".
 
 The host keeps the `SeenKinds` set per agent session and passes it to every `resolveCall`, which adds to it.
 `hints: "always"` resends everything, and clearing the set (for example on a no-path call) starts over. **A host that rebuilds the set,
-for example in another process, adds every entry of `hint.seen`.** With only `hint.kind` in it, all nodes of a kind count as seen.
+for example in another process, adds every entry of `hint.seen` and of `seen`.** With only `hint.kind` in it, all nodes of a kind count as seen.
+
+`$help` follows the same memory. It prints the member list in full when the session does not have it, and then counts as having sent it (the answer
+carries `seen`). Otherwise it prints the long-form text and the names:
+
+```text
+members (full lines were sent earlier in this session; for all of them again pass hints: "always", or read one with "board.<member>.$help"):
+  url
+  automation (shared by browser pages and boards): click(), fill()
+```
+
+A `$help` that `maxLength` cut does not count as sent. Offer `hints` in your tool, so that an agent that lost its context can ask for the lines again.
 
 **Shared member groups.** When several kinds carry the same members (one automation API on several
 host objects, say), give those members a `group` key and declare a title in `groups`. The members stay
@@ -509,10 +520,10 @@ members:
 A later kind carrying the same group prints one line instead:
 
 ```text
-  automation (shared by browser pages and boards): click, fill — full lines were listed earlier in this session; details: "board.$help" or "board.<member>.$help".
+  automation (shared by browser pages and boards): click, fill — full lines were sent earlier in this session; for all of them again pass hints: "always", or read one with "board.<member>.$help".
 ```
 
-`hints: "always"` and `$help` always print groups in full.
+`hints: "always"` always prints groups in full.
 
 **Children cap.** Hints and `$help` list at most `childrenLimit` live children (default 20) and end
 with a count line. For a node with `index()` it also names the next child:
@@ -529,16 +540,17 @@ boards.search(text).` `formatChildren(path, children, cap?)` applies a cap only 
 
 `helpSearch(root, query, limit?)` walks the tree from a root and returns matching members, `$help`
 paragraphs, member `help` lines (as `help-text`, at the member's `$help` path), element purposes,
-and live child entries, each with its path and origin. Queries and
+and live child entries, each with its path and origin. A member is one result: its line, with the best line of its help after a `|` when
+that line has more of the query. When several kinds share it, `path` is the place that fits the query best and `alsoAt` lists the others. Queries and
 indexed text are tokenized across punctuation and camelCase; complete identifiers are retained as
 tokens as well. A query word matches an indexed word exactly or as a prefix, so `row` matches
 `rows` and `addRows`, while `table` does not match `writable`. Common English stop words are
 ignored when the query has other words; an all-stop-word query still searches those words.
 
-Results rank by the number of query tokens matched, then by exact-word matches over prefixes.
-Member, kind-summary, and element hits rank above live child entries, which rank above help text.
-Concrete paths containing `[` break ties only within those relevance and origin tiers. Traversal
-order resolves remaining ties. Expose it as a member of your root node so an agent can ask "where do
+A word of the query counts most in the name of a member or control, less in its line, and least in a help line. A rare word of
+the tree counts more than a common one, an exact word more than a prefix, and results that match more of the query come first. The kind and summary of
+the node decide between equals: "click in a web page" gives the `click` of the web page before the one of a dialog. A concrete path containing `[`, then traversal
+order, resolve ties. The search knows no synonyms: put the words that agents use into the summaries. Expose it as a member of your root node so an agent can ask "where do
 I add a row" instead of guessing:
 
 ```js

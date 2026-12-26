@@ -4,6 +4,7 @@ import {
     IAiMember,
     IAiMemberGroup,
     IAiVisionDescriptor,
+    isMemberListSeen,
     memberGroupSeenKey,
     memberListSeenKey,
     visibleMembers,
@@ -143,10 +144,10 @@ function groupTitle(key: string, groups: readonly IAiMemberGroup[] | undefined):
     return title || key;
 }
 
-function compactGroupAdvice(helpPath: string | undefined): string {
-    if (helpPath === undefined) return "full lines were listed earlier in this session; details: \"$help\" on this object.";
-    const base = helpPath ? `${helpPath}.` : "";
-    return `full lines were listed earlier in this session; details: "${base}$help" or "${base}<member>.$help".`;
+/** How to get member lines again that the session has: all of them, or one member with its details. */
+function repeatAdvice(helpPath: string | undefined): string {
+    const one = helpPath === undefined ? "" : `, or read one with "${helpPath ? `${helpPath}.` : ""}<member>.$help"`;
+    return `full lines were sent earlier in this session; for all of them again pass hints: "always"${one}`;
 }
 
 /**
@@ -171,7 +172,7 @@ function renderMembers(allMembers: readonly IAiMember[], options: MemberListOpti
         const title = groupTitle(member.group, options.groups);
         const seenKey = memberGroupSeenKey(member.group);
         if (options.seen?.has(seenKey)) {
-            lines.push(`  ${title}: ${groupMembers.map(item => item.name).join(", ")} — ${compactGroupAdvice(options.helpPath)}`);
+            lines.push(`  ${title}: ${groupMembers.map(item => item.name).join(", ")} — ${repeatAdvice(options.helpPath)}.`);
         } else {
             lines.push(`  ${title}:`);
             for (const item of groupMembers) lines.push(`  ${formatMember(item)}`);
@@ -181,9 +182,18 @@ function renderMembers(allMembers: readonly IAiMember[], options: MemberListOpti
     return { text: `members:\n${lines.join("\n")}`, fullGroups };
 }
 
-/** The `members:` block, every line in full; grouped members under their group's title. */
-export function formatMembers(allMembers: readonly IAiMember[], groups?: readonly IAiMemberGroup[]): string {
-    return renderMembers(allMembers, { groups }).text;
+/** The members of a list that the session has: their names only, each group on a line of its own. */
+function renderMemberNames(allMembers: readonly IAiMember[], groups: readonly IAiMemberGroup[] | undefined, helpPath: string): string {
+    const members = visibleMembers(allMembers);
+    if (members.length === 0) return "";
+    const byGroup = new Map<string | undefined, string[]>();
+    for (const member of members) {
+        const names = byGroup.get(member.group) ?? [];
+        names.push(member.kind === "method" ? `${member.name}()` : member.name);
+        byGroup.set(member.group, names);
+    }
+    const lines = [...byGroup].map(([group, names]) => `  ${group ? `${groupTitle(group, groups)}: ` : ""}${names.join(", ")}`);
+    return `members (${repeatAdvice(helpPath)}):\n${lines.join("\n")}`;
 }
 
 /**
@@ -350,18 +360,28 @@ export async function buildDescription(path: string, descriptor: IAiVisionDescri
     };
 }
 
+/** A `$help` text, and what it adds to the session's seen set when the agent gets all of it (see `IHint.seen`). */
+export interface IHelpText {
+    readonly text: string;
+    readonly seen: readonly string[];
+}
+
 /**
- * The full `$help` rendering: long-form help, then members, then live children. Every member
- * group is printed in full (an explicit request); live children follow the descriptor's cap.
+ * The full `$help` rendering: long-form help, then members, then live children, which follow the descriptor's cap.
+ * @param seen the session's seen set, read only: a member list that is in it prints as names, and so does a shared
+ *   group. Omit it (as for `hints: "always"`) to print every line.
  */
-export async function buildHelp(path: string, descriptor: IAiVisionDescriptor): Promise<string> {
+export async function buildHelp(path: string, descriptor: IAiVisionDescriptor, seen?: ReadonlySet<string>): Promise<IHelpText> {
     const parts: string[] = [headline(descriptor)];
     if (descriptor.overview) parts.push(descriptor.overview);
     const help = typeof descriptor.help === "function" ? descriptor.help() : descriptor.help;
     if (help) parts.push(help.trim());
-    const membersText = formatMembers(descriptor.members, descriptor.groups);
-    if (membersText) parts.push(membersText);
+    const isSent = !!seen && isMemberListSeen(seen, descriptor);
+    const { text, fullGroups } = isSent
+        ? { text: renderMemberNames(descriptor.members, descriptor.groups, path), fullGroups: [] }
+        : renderMembers(descriptor.members, { groups: descriptor.groups, seen, helpPath: path });
+    if (text) parts.push(text);
     const childrenText = formatChildren(path, await descriptor.children?.() ?? [], childrenCapOf(descriptor));
     if (childrenText) parts.push(childrenText);
-    return parts.join("\n\n");
+    return { text: parts.join("\n\n"), seen: isSent ? [] : [descriptor.kind, memberListSeenKey(descriptor), ...fullGroups] };
 }
